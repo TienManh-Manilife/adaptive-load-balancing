@@ -1,0 +1,6 @@
+venv/
+
+adaptive-cloud-key.pem
+documents/
+
+__pycache__
