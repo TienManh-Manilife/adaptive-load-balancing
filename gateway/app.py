@@ -1,4 +1,4 @@
-from balancer import LoadBalancer
+from .balancer import LoadBalancer
 import asyncio
 import os
 import statistics
