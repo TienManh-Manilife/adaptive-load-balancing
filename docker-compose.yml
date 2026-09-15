@@ -1,16 +1,4 @@
 services:
-  serverless:
-    image: python:3.12-slim
-    working_dir: /app
-    volumes:
-      - .:/app
-    command: sh -c "pip install -q -r requirements.txt && uvicorn backend_serverless.app:app --host 0.0.0.0 --port 8001"
-  container:
-    image: python:3.12-slim
-    working_dir: /app
-    volumes:
-      - .:/app
-    command: sh -c "pip install -q -r requirements.txt && uvicorn backend_container.app:app --host 0.0.0.0 --port 8002"
   gateway:
     image: python:3.12-slim
     working_dir: /app
@@ -19,10 +7,11 @@ services:
     ports:
       - "8000:8000"
     environment:
-      SERVERLESS_URL: http://serverless:8001
-      CONTAINER_URL: http://container:8002
+      BACKEND_A_URL: http://host.docker.internal:8001
+      BACKEND_B_URL: http://host.docker.internal:8002
+      BACKEND_C_URL: http://host.docker.internal:8003
       SELF_URL: http://gateway:8000
+      DEFAULT_BACKEND: A
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command: sh -c "pip install -q -r requirements.txt && uvicorn gateway.app:app --host 0.0.0.0 --port 8000"
-    depends_on:
-      - serverless
-      - container

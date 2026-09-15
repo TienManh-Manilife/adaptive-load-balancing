@@ -7,41 +7,66 @@ from pathlib import Path
 from typing import Deque, Dict, Optional
 
 import httpx
-import psutil
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Adaptive Cloud Performance Lab")
+app = FastAPI(title="Distributed Cloud Performance Gateway")
 
-SERVERLESS_URL = os.getenv("SERVERLESS_URL", "http://127.0.0.1:8001")
-CONTAINER_URL = os.getenv("CONTAINER_URL", "http://127.0.0.1:8002")
+# ---------------------------------------------------------------------------
+# Backend integration contract
+# ---------------------------------------------------------------------------
+# Person 1 can run three servers on these addresses (or override with env vars).
+# Expected backend API:
+#   GET  /health
+#   POST /work
+#   GET  /metrics    (CPU/RAM/active requests/etc.; optional while integrating)
+BACKENDS = {
+    "A": os.getenv("BACKEND_A_URL", "http://127.0.0.1:8001"),
+    "B": os.getenv("BACKEND_B_URL", "http://127.0.0.1:8002"),
+    "C": os.getenv("BACKEND_C_URL", "http://127.0.0.1:8003"),
+}
 SELF_URL = os.getenv("SELF_URL", "http://127.0.0.1:8000")
+DEFAULT_BACKEND = os.getenv("DEFAULT_BACKEND", "A").upper()
+
 WINDOW_SECONDS = 10
-MAX_EVENTS = 10_000
+MAX_EVENTS = 20_000
 HISTORY_POINTS = 120
 
-current_mode = "serverless"
-auto_adapt = False
 started_at = time.time()
-
 request_events: Deque[dict] = deque(maxlen=MAX_EVENTS)
-mode_history: Deque[dict] = deque(maxlen=200)
-mode_history.append({"at": time.time(), "mode": current_mode, "reason": "startup"})
-last_mode_change_at = time.time()
+server_events: Dict[str, Deque[dict]] = {
+    server_id: deque(maxlen=MAX_EVENTS) for server_id in BACKENDS
+}
 metric_history: Deque[dict] = deque(maxlen=HISTORY_POINTS)
 
 active_requests = 0
 total_requests = 0
 successful_requests = 0
 failed_requests = 0
+server_active_requests = {server_id: 0 for server_id in BACKENDS}
+server_totals = {
+    server_id: {"requests": 0, "successful": 0, "failed": 0}
+    for server_id in BACKENDS
+}
+server_remote_metrics: Dict[str, dict] = {
+    server_id: {
+        "online": False,
+        "health": None,
+        "metrics": None,
+        "last_updated": None,
+        "error": "Not checked yet",
+    }
+    for server_id in BACKENDS
+}
 
 load_task: Optional[asyncio.Task] = None
 load_state = {
     "running": False,
     "preset": None,
-    "target_rps": 0,
-    "duration_s": 0,
+    "target_rps": 0.0,
+    "duration_s": 0.0,
+    "payload_size": 100,
     "started_at": None,
     "generated": 0,
 }
@@ -51,24 +76,18 @@ class WorkRequest(BaseModel):
     payload_size: int = Field(default=100, ge=1, le=10000)
 
 
-class ModeRequest(BaseModel):
-    mode: str
-    reason: str = "manual-ui"
-
-
-class AutoRequest(BaseModel):
-    enabled: bool
-
-
-class LoadRequest(BaseModel):
-    preset: str
+class ExperimentRequest(BaseModel):
+    preset: Optional[str] = None
+    custom_rps: Optional[float] = Field(default=None, gt=0, le=2000)
+    duration_s: Optional[float] = Field(default=None, gt=0, le=3600)
+    payload_size: Optional[int] = Field(default=None, ge=1, le=10000)
 
 
 LOAD_PRESETS = {
-    "low": {"rps": 1, "duration": 25, "payload_size": 100},
-    "medium": {"rps": 5, "duration": 25, "payload_size": 150},
-    "high": {"rps": 15, "duration": 25, "payload_size": 200},
-    "burst": {"rps": 40, "duration": 12, "payload_size": 250},
+    "low": {"rps": 1.0, "duration": 25.0, "payload_size": 100},
+    "medium": {"rps": 5.0, "duration": 25.0, "payload_size": 150},
+    "high": {"rps": 15.0, "duration": 25.0, "payload_size": 200},
+    "burst": {"rps": 40.0, "duration": 12.0, "payload_size": 250},
 }
 
 
@@ -80,62 +99,82 @@ def percentile(values, p: float) -> float:
     return float(vals[max(0, min(idx, len(vals) - 1))])
 
 
-def recent_events(now=None):
+def _recent(events: Deque[dict], now: Optional[float] = None):
     now = now or time.time()
     cutoff = now - WINDOW_SECONDS
-    return [e for e in request_events if e["at"] >= cutoff]
+    return [event for event in events if event["at"] >= cutoff]
 
 
-def metrics_snapshot(include_history=True) -> Dict:
-    now = time.time()
-    recent = recent_events(now)
-    latencies = [e["latency_ms"] for e in recent]
-    backend_times = [e["backend_ms"] for e in recent]
-    success_recent = sum(1 for e in recent if e["ok"])
-    errors_recent = len(recent) - success_recent
+def _event_metrics(events: Deque[dict], now: Optional[float] = None) -> dict:
+    now = now or time.time()
+    recent = _recent(events, now)
+    latencies = [event["latency_ms"] for event in recent]
+    successes = sum(1 for event in recent if event["ok"])
+    errors = len(recent) - successes
 
-    # During the first seconds of a test, use the observed span; after that use the full rolling window.
     if recent:
         effective_span = min(WINDOW_SECONDS, max(1.0, now - recent[0]["at"]))
     else:
         effective_span = WINDOW_SECONDS
-    rps = len(recent) / effective_span
-    throughput = success_recent / effective_span
 
-    process = psutil.Process(os.getpid())
-    cpu = psutil.cpu_percent(interval=None)
-    memory = psutil.virtual_memory()
-    process_mem_mb = process.memory_info().rss / (1024 * 1024)
-
-    avg = statistics.fmean(latencies) if latencies else 0.0
-    backend_avg = statistics.fmean(backend_times) if backend_times else 0.0
-    overhead_avg = max(0.0, avg - backend_avg)
-
-    snapshot = {
-        "timestamp": now,
-        "current_mode": current_mode,
-        "auto_adapt": auto_adapt,
-        "window_seconds": WINDOW_SECONDS,
+    return {
         "requests_in_window": len(recent),
-        "rps": round(rps, 2),
-        "throughput_rps": round(throughput, 2),
-        "active_requests": active_requests,
-        "avg_latency_ms": round(avg, 2),
+        "rps": round(len(recent) / effective_span, 2),
+        "throughput_rps": round(successes / effective_span, 2),
+        "avg_latency_ms": round(statistics.fmean(latencies), 2) if latencies else 0.0,
         "p50_latency_ms": round(percentile(latencies, 0.50), 2),
         "p95_latency_ms": round(percentile(latencies, 0.95), 2),
         "p99_latency_ms": round(percentile(latencies, 0.99), 2),
-        "min_latency_ms": round(min(latencies), 2) if latencies else 0.0,
-        "max_latency_ms": round(max(latencies), 2) if latencies else 0.0,
-        "avg_backend_process_ms": round(backend_avg, 2),
-        "avg_gateway_overhead_ms": round(overhead_avg, 2),
-        "error_rate": round(errors_recent / len(recent), 4) if recent else 0.0,
-        "system": {
-            "cpu_percent": round(cpu, 1),
-            "memory_percent": round(memory.percent, 1),
-            "memory_used_gb": round((memory.total - memory.available) / (1024 ** 3), 2),
-            "memory_total_gb": round(memory.total / (1024 ** 3), 2),
-            "gateway_process_memory_mb": round(process_mem_mb, 1),
-        },
+        "error_rate": round(errors / len(recent), 4) if recent else 0.0,
+    }
+
+
+def _extract_number(data: Optional[dict], *keys):
+    if not isinstance(data, dict):
+        return None
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, (int, float)):
+            return value
+    return None
+
+
+def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
+    now = now or time.time()
+    observed = _event_metrics(server_events[server_id], now)
+    remote = server_remote_metrics[server_id]
+    metrics = remote.get("metrics") if isinstance(remote.get("metrics"), dict) else {}
+
+    # CPU/RAM/active values belong to Person 1's backend /metrics endpoint.
+    # Several common field names are accepted to make integration easier.
+    cpu = _extract_number(metrics, "cpu_percent", "cpu", "cpu_usage")
+    ram = _extract_number(metrics, "ram_percent", "memory_percent", "ram", "memory_usage")
+    remote_active = _extract_number(metrics, "active_requests", "active")
+
+    return {
+        "server_id": server_id,
+        "url": BACKENDS[server_id],
+        "online": bool(remote.get("online")),
+        "last_updated": remote.get("last_updated"),
+        "health": remote.get("health"),
+        "health_error": remote.get("error"),
+        **observed,
+        "active_requests": int(remote_active) if remote_active is not None else server_active_requests[server_id],
+        "cpu_percent": round(float(cpu), 1) if cpu is not None else None,
+        "ram_percent": round(float(ram), 1) if ram is not None else None,
+        "totals": dict(server_totals[server_id]),
+        "backend_metrics": metrics,
+    }
+
+
+def metrics_snapshot(include_history: bool = True) -> Dict:
+    now = time.time()
+    global_metrics = _event_metrics(request_events, now)
+    snapshot = {
+        "timestamp": now,
+        "window_seconds": WINDOW_SECONDS,
+        **global_metrics,
+        "active_requests": active_requests,
         "totals": {
             "requests": total_requests,
             "successful": successful_requests,
@@ -143,58 +182,80 @@ def metrics_snapshot(include_history=True) -> Dict:
             "uptime_s": round(now - started_at, 1),
         },
         "load": dict(load_state),
-        "mode_history": list(mode_history)[-10:],
+        "servers": {
+            server_id: server_snapshot(server_id, now)
+            for server_id in BACKENDS
+        },
     }
     if include_history:
         snapshot["history"] = list(metric_history)
     return snapshot
 
 
-async def change_mode(mode: str, reason: str):
-    global current_mode, last_mode_change_at
-    if mode not in {"serverless", "container"}:
-        raise ValueError("Unsupported mode")
-    if mode != current_mode:
-        current_mode = mode
-        last_mode_change_at = time.time()
-        mode_history.append({"at": last_mode_change_at, "mode": mode, "reason": reason})
+# ---------------------------------------------------------------------------
+# Routing integration point for Person 3
+# ---------------------------------------------------------------------------
+def select_backend() -> str:
+    """Return A/B/C.
+
+    This project intentionally does NOT implement Round Robin, Random,
+    Least Response Time, or Least Connections here. Person 3 can replace
+    only this function (or call their routing module from it).
+    """
+    return DEFAULT_BACKEND if DEFAULT_BACKEND in BACKENDS else "A"
 
 
-def backend_url():
-    return SERVERLESS_URL if current_mode == "serverless" else CONTAINER_URL
-
-
-async def maybe_auto_adapt():
-    if not auto_adapt:
+async def _poll_backend(server_id: str, client: httpx.AsyncClient):
+    base_url = BACKENDS[server_id]
+    record = server_remote_metrics[server_id]
+    try:
+        health_response = await client.get(f"{base_url}/health", timeout=1.5)
+        health_response.raise_for_status()
+        record["health"] = health_response.json()
+        record["online"] = True
+        record["error"] = None
+    except Exception as exc:
+        record["online"] = False
+        record["health"] = None
+        record["metrics"] = None
+        record["error"] = str(exc)
+        record["last_updated"] = time.time()
         return
-    m = metrics_snapshot(include_history=False)
-    if time.time() - last_mode_change_at < 8:
-        return
-    # Basic local policy for proving adaptation. It can later be replaced by ML/RL.
-    high_load = m["rps"] >= 5.0
-    stressed = m["rps"] >= 2.0 and m["p95_latency_ms"] >= 180
-    if current_mode == "serverless" and (high_load or stressed):
-        await change_mode("container", "auto: high load/latency")
-    elif current_mode == "container" and m["rps"] <= 1.2 and m["active_requests"] == 0:
-        await change_mode("serverless", "auto: low load")
+
+    try:
+        metrics_response = await client.get(f"{base_url}/metrics", timeout=1.5)
+        if metrics_response.status_code < 400:
+            data = metrics_response.json()
+            record["metrics"] = data if isinstance(data, dict) else None
+        else:
+            record["metrics"] = None
+    except Exception:
+        # /metrics is Person 1's responsibility. Backend can still be online
+        # while this endpoint is not implemented yet.
+        record["metrics"] = None
+    record["last_updated"] = time.time()
 
 
 @app.on_event("startup")
 async def startup_tasks():
     async def sampler():
-        while True:
-            await maybe_auto_adapt()
-            snap = metrics_snapshot(include_history=False)
-            metric_history.append({
-                "t": snap["timestamp"],
-                "rps": snap["rps"],
-                "p95": snap["p95_latency_ms"],
-                "avg": snap["avg_latency_ms"],
-                "cpu": snap["system"]["cpu_percent"],
-                "active": snap["active_requests"],
-                "mode": snap["current_mode"],
-            })
-            await asyncio.sleep(1)
+        async with httpx.AsyncClient() as client:
+            while True:
+                await asyncio.gather(
+                    *(_poll_backend(server_id, client) for server_id in BACKENDS),
+                    return_exceptions=True,
+                )
+                snap = metrics_snapshot(include_history=False)
+                metric_history.append({
+                    "t": snap["timestamp"],
+                    "rps": snap["rps"],
+                    "throughput": snap["throughput_rps"],
+                    "p95": snap["p95_latency_ms"],
+                    "avg": snap["avg_latency_ms"],
+                    "error_rate": snap["error_rate"],
+                })
+                await asyncio.sleep(1)
+
     asyncio.create_task(sampler())
 
 
@@ -206,7 +267,7 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": current_mode}
+    return {"status": "ok", "gateway": "distributed-performance-gateway", "port": 8000}
 
 
 @app.get("/metrics-json")
@@ -214,118 +275,133 @@ def metrics_json():
     return metrics_snapshot(include_history=True)
 
 
-@app.post("/mode")
-async def set_mode(body: ModeRequest):
-    if body.mode not in {"serverless", "container"}:
-        raise HTTPException(status_code=400, detail="mode must be serverless or container")
-    await change_mode(body.mode, body.reason)
-    return {"mode": current_mode}
-
-
-@app.post("/auto")
-async def set_auto(body: AutoRequest):
-    global auto_adapt
-    auto_adapt = body.enabled
-    return {"auto_adapt": auto_adapt}
-
-
 @app.post("/work")
 async def work(body: WorkRequest):
     global active_requests, total_requests, successful_requests, failed_requests
+
+    server_id = select_backend()
+    if server_id not in BACKENDS:
+        raise HTTPException(status_code=503, detail=f"Unknown backend selected: {server_id}")
+
     started = time.perf_counter()
     active_requests += 1
+    server_active_requests[server_id] += 1
     total_requests += 1
-    routed_mode = current_mode
+    server_totals[server_id]["requests"] += 1
+
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            response = await client.post(f"{backend_url()}/work", json=body.model_dump())
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(f"{BACKENDS[server_id]}/work", json=body.model_dump())
+
         latency_ms = (time.perf_counter() - started) * 1000.0
         ok = response.status_code < 400
+        event = {"at": time.time(), "latency_ms": latency_ms, "ok": ok, "server_id": server_id}
+        request_events.append(event)
+        server_events[server_id].append(event)
+
         if ok:
             successful_requests += 1
+            server_totals[server_id]["successful"] += 1
             data = response.json()
-            backend_ms = float(data.get("backend_process_ms", 0.0))
-        else:
-            failed_requests += 1
-            backend_ms = 0.0
-            data = {"detail": response.text}
-        request_events.append({
-            "at": time.time(),
-            "latency_ms": latency_ms,
-            "backend_ms": backend_ms,
-            "ok": ok,
-            "mode": routed_mode,
-        })
-        if not ok:
-            raise HTTPException(status_code=response.status_code, detail=data)
-        return {
-            **data,
-            "routed_mode": routed_mode,
-            "total_latency_ms": round(latency_ms, 2),
-            "gateway_overhead_ms": round(max(0.0, latency_ms - backend_ms), 2),
-        }
+            return {
+                **data,
+                "server_id": server_id,
+                "total_latency_ms": round(latency_ms, 2),
+            }
+
+        failed_requests += 1
+        server_totals[server_id]["failed"] += 1
+        raise HTTPException(status_code=response.status_code, detail=response.text)
+
     except httpx.RequestError as exc:
         failed_requests += 1
+        server_totals[server_id]["failed"] += 1
         latency_ms = (time.perf_counter() - started) * 1000.0
-        request_events.append({"at": time.time(), "latency_ms": latency_ms, "backend_ms": 0.0, "ok": False, "mode": routed_mode})
-        raise HTTPException(status_code=503, detail=f"Backend unavailable: {exc}")
+        event = {"at": time.time(), "latency_ms": latency_ms, "ok": False, "server_id": server_id}
+        request_events.append(event)
+        server_events[server_id].append(event)
+        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}")
     finally:
         active_requests -= 1
+        server_active_requests[server_id] -= 1
 
 
 async def _fire_one(client: httpx.AsyncClient, payload_size: int):
     try:
-        await client.post(f"{SELF_URL}/work", json={"payload_size": payload_size}, timeout=10.0)
+        await client.post(
+            f"{SELF_URL}/work",
+            json={"payload_size": payload_size},
+            timeout=12.0,
+        )
     except Exception:
+        # /work already records gateway-visible failures when possible.
         pass
 
 
-async def _load_runner(preset_name: str):
-    global load_state
-    cfg = LOAD_PRESETS[preset_name]
+def _resolve_experiment(body: ExperimentRequest) -> dict:
+    if body.custom_rps is not None:
+        return {
+            "preset": "custom",
+            "rps": float(body.custom_rps),
+            "duration": float(body.duration_s or 25.0),
+            "payload_size": int(body.payload_size or 100),
+        }
+
+    preset = (body.preset or "").lower()
+    if preset not in LOAD_PRESETS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"preset must be one of {list(LOAD_PRESETS)} or provide custom_rps",
+        )
+    config = dict(LOAD_PRESETS[preset])
+    if body.duration_s is not None:
+        config["duration"] = float(body.duration_s)
+    if body.payload_size is not None:
+        config["payload_size"] = int(body.payload_size)
+    return {"preset": preset, **config}
+
+
+async def _load_runner(config: dict):
     load_state.update({
         "running": True,
-        "preset": preset_name,
-        "target_rps": cfg["rps"],
-        "duration_s": cfg["duration"],
+        "preset": config["preset"],
+        "target_rps": config["rps"],
+        "duration_s": config["duration"],
+        "payload_size": config["payload_size"],
         "started_at": time.time(),
         "generated": 0,
     })
-    interval = 1.0 / cfg["rps"]
-    end_at = time.perf_counter() + cfg["duration"]
+
+    interval = 1.0 / config["rps"]
+    end_at = time.perf_counter() + config["duration"]
+    next_fire = time.perf_counter()
     pending = set()
+
     async with httpx.AsyncClient() as client:
         while time.perf_counter() < end_at and load_state["running"]:
-            loop_started = time.perf_counter()
-            task = asyncio.create_task(_fire_one(client, cfg["payload_size"]))
+            now = time.perf_counter()
+            if now < next_fire:
+                await asyncio.sleep(next_fire - now)
+                continue
+
+            task = asyncio.create_task(_fire_one(client, config["payload_size"]))
             pending.add(task)
             task.add_done_callback(pending.discard)
             load_state["generated"] += 1
-            elapsed = time.perf_counter() - loop_started
-            await asyncio.sleep(max(0.0, interval - elapsed))
+            next_fire += interval
+
+            # If the event loop falls far behind, do not create an unbounded burst
+            # attempting to "catch up" every missed scheduling slot.
+            if next_fire < time.perf_counter() - 1.0:
+                next_fire = time.perf_counter()
+
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
     load_state["running"] = False
 
 
-@app.post("/load/start")
-async def start_load(body: LoadRequest):
-    global load_task
-    if body.preset not in LOAD_PRESETS:
-        raise HTTPException(status_code=400, detail=f"preset must be one of {list(LOAD_PRESETS)}")
-    if load_task and not load_task.done():
-        load_state["running"] = False
-        load_task.cancel()
-        try:
-            await load_task
-        except BaseException:
-            pass
-    load_task = asyncio.create_task(_load_runner(body.preset))
-    return {"started": body.preset, **LOAD_PRESETS[body.preset]}
-
-
-@app.post("/load/stop")
-async def stop_load():
+async def _cancel_load_task():
     global load_task
     load_state["running"] = False
     if load_task and not load_task.done():
@@ -334,13 +410,65 @@ async def stop_load():
             await load_task
         except BaseException:
             pass
+    load_task = None
+
+
+@app.post("/experiment/start")
+async def start_experiment(body: ExperimentRequest):
+    global load_task
+    config = _resolve_experiment(body)
+    await _cancel_load_task()
+    load_task = asyncio.create_task(_load_runner(config))
+    return {"started": True, **config}
+
+
+@app.post("/experiment/stop")
+async def stop_experiment():
+    await _cancel_load_task()
     return {"stopped": True}
 
 
-@app.post("/reset")
-async def reset_metrics():
-    global total_requests, successful_requests, failed_requests
+@app.post("/experiment/reset")
+async def reset_experiment():
+    global total_requests, successful_requests, failed_requests, active_requests
+
+    await _cancel_load_task()
     request_events.clear()
     metric_history.clear()
-    total_requests = successful_requests = failed_requests = 0
+    for events in server_events.values():
+        events.clear()
+
+    total_requests = 0
+    successful_requests = 0
+    failed_requests = 0
+    active_requests = 0
+    for server_id in BACKENDS:
+        server_active_requests[server_id] = 0
+        server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
+
+    load_state.update({
+        "running": False,
+        "preset": None,
+        "target_rps": 0.0,
+        "duration_s": 0.0,
+        "payload_size": 100,
+        "started_at": None,
+        "generated": 0,
+    })
     return {"reset": True}
+
+
+# Backward-compatible aliases for the previous UI/scripts.
+@app.post("/load/start")
+async def legacy_start_load(body: ExperimentRequest):
+    return await start_experiment(body)
+
+
+@app.post("/load/stop")
+async def legacy_stop_load():
+    return await stop_experiment()
+
+
+@app.post("/reset")
+async def legacy_reset():
+    return await reset_experiment()

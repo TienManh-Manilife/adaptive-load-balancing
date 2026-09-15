@@ -3,146 +3,263 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Adaptive Cloud Performance Lab</title>
+  <title>Distributed Cloud Performance Lab</title>
   <style>
-    :root { --bg:#0b1020; --panel:#121a2e; --panel2:#17223c; --text:#edf2ff; --muted:#91a0bd; --good:#5ee6a8; --warn:#ffd166; --bad:#ff7b8a; --accent:#75a7ff; }
+    :root {
+      --bg:#0b1020; --panel:#121a2e; --panel2:#17223c; --text:#edf2ff;
+      --muted:#91a0bd; --good:#5ee6a8; --warn:#ffd166; --bad:#ff7b8a;
+      --accent:#75a7ff; --border:#26324d;
+    }
     * { box-sizing:border-box; }
     body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
-    .wrap { width:min(1320px, calc(100% - 32px)); margin:26px auto 48px; }
+    .wrap { width:min(1440px, calc(100% - 30px)); margin:24px auto 48px; }
     h1 { margin:0 0 6px; font-size:29px; letter-spacing:-.5px; }
-    .subtitle { color:var(--muted); margin-bottom:22px; }
-    .topbar,.grid,.charts { display:grid; gap:14px; }
-    .topbar { grid-template-columns: 1.4fr 1fr; }
-    .grid { grid-template-columns:repeat(6,1fr); margin-top:14px; }
-    .charts { grid-template-columns:1fr 1fr; margin-top:14px; }
-    .card { background:linear-gradient(180deg,var(--panel),#10172a); border:1px solid #26324d; border-radius:15px; padding:17px; box-shadow:0 8px 30px rgba(0,0,0,.16); }
-    .metric { min-height:100px; }
-    .label { color:var(--muted); font-size:13px; margin-bottom:7px; }
-    .value { font-size:28px; font-weight:750; letter-spacing:-.5px; }
-    .small { color:var(--muted); font-size:12px; margin-top:7px; }
-    .controls { display:flex; flex-wrap:wrap; gap:9px; margin-top:12px; }
-    button { border:1px solid #334363; background:#1b2948; color:var(--text); padding:10px 13px; border-radius:9px; font-weight:650; cursor:pointer; transition:.15s; }
+    h2 { margin:0; font-size:18px; }
+    .subtitle,.small,.muted { color:var(--muted); }
+    .subtitle { margin-bottom:18px; }
+    .card { background:linear-gradient(180deg,var(--panel),#10172a); border:1px solid var(--border); border-radius:15px; padding:16px; box-shadow:0 8px 30px rgba(0,0,0,.16); }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    .controls { display:flex; flex-wrap:wrap; gap:9px; margin-top:13px; align-items:end; }
+    button { border:1px solid #334363; background:#1b2948; color:var(--text); padding:10px 13px; border-radius:9px; font-weight:700; cursor:pointer; transition:.15s; }
     button:hover { transform:translateY(-1px); border-color:#5c77ac; }
+    button.selected { outline:2px solid var(--accent); border-color:var(--accent); }
     button.low { background:#15392f; } button.medium { background:#3d341a; } button.high { background:#452735; } button.burst { background:#482545; }
-    button.stop { background:#44202a; } button.primary { background:#244985; }
+    button.start { background:#244985; } button.stop { background:#44202a; } button.reset { background:#2a3040; }
+    input { background:#0d1528; border:1px solid #344360; color:var(--text); padding:9px 10px; border-radius:8px; width:110px; outline:none; }
+    input:focus { border-color:var(--accent); }
+    label { display:flex; flex-direction:column; gap:5px; color:var(--muted); font-size:12px; }
     .badge { display:inline-flex; align-items:center; gap:7px; background:#19243f; border:1px solid #2e3c5c; padding:7px 10px; border-radius:999px; font-size:13px; }
     .dot { width:9px; height:9px; border-radius:50%; background:var(--good); box-shadow:0 0 10px var(--good); }
-    .row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-    canvas { width:100%; height:220px; display:block; margin-top:10px; }
+    .dot.offline { background:var(--bad); box-shadow:0 0 10px var(--bad); }
+    .dot.unknown { background:var(--warn); box-shadow:0 0 10px var(--warn); }
+    .section { margin-top:14px; }
+    .global-grid { display:grid; grid-template-columns:repeat(7,1fr); gap:12px; margin-top:12px; }
+    .metric { min-height:96px; }
+    .label { color:var(--muted); font-size:12px; margin-bottom:7px; }
+    .value { font-size:25px; font-weight:780; letter-spacing:-.4px; }
+    .unit { font-size:13px; color:var(--muted); }
+    .server-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-top:12px; }
+    .server-card { min-width:0; }
+    .server-title { font-size:20px; font-weight:780; }
+    .server-metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:13px; }
+    .server-metric { background:#0f172a; border:1px solid #26324d; border-radius:10px; padding:10px; min-width:0; }
+    .server-metric .value { font-size:18px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .charts { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:14px; }
+    canvas { width:100%; height:215px; display:block; margin-top:9px; }
     table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
     th,td { text-align:left; border-bottom:1px solid #27324a; padding:9px 6px; }
     th { color:var(--muted); font-weight:600; }
-    .status { color:var(--good); font-weight:700; }
-    .load-running { color:var(--warn); font-weight:700; }
-    @media (max-width:1100px){ .grid{grid-template-columns:repeat(3,1fr)} }
-    @media (max-width:760px){ .topbar,.charts{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,1fr)} }
+    .status-good { color:var(--good); font-weight:700; }
+    .status-warn { color:var(--warn); font-weight:700; }
+    .status-bad { color:var(--bad); font-weight:700; }
+    .notice { padding:10px 12px; border:1px solid #334363; border-radius:10px; color:var(--muted); background:#10182b; margin-top:12px; font-size:12px; }
+    @media (max-width:1200px){ .global-grid{grid-template-columns:repeat(4,1fr)} .server-metrics{grid-template-columns:repeat(2,1fr)} }
+    @media (max-width:900px){ .server-grid,.charts{grid-template-columns:1fr}.global-grid{grid-template-columns:repeat(2,1fr)} }
+    @media (max-width:560px){ .global-grid{grid-template-columns:1fr}.server-metrics{grid-template-columns:repeat(2,1fr)} }
   </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Adaptive Cloud Performance Lab</h1>
-  <div class="subtitle">Môi trường local để tạo tải và quan sát hiệu năng server — không có dịch vụ AI.</div>
+  <h1>Distributed Cloud Performance Lab</h1>
+  <div class="subtitle">Gateway :8000 · Load Generator · Global Metrics · Server A/B/C Monitoring</div>
 
-  <div class="topbar">
-    <div class="card">
-      <div class="row">
-        <div>
-          <div class="label">Tạo workload</div>
-          <div style="font-size:20px;font-weight:700">Chọn mức request để test hệ thống</div>
-        </div>
-        <div class="badge"><span class="dot"></span><span id="loadStatus">Idle</span></div>
+  <div class="card">
+    <div class="row">
+      <div>
+        <div class="label">Experiment control</div>
+        <h2>Chọn workload, sau đó Start</h2>
       </div>
-      <div class="controls">
-        <button class="low" onclick="startLoad('low')">Low · 1 req/s</button>
-        <button class="medium" onclick="startLoad('medium')">Medium · 5 req/s</button>
-        <button class="high" onclick="startLoad('high')">High · 15 req/s</button>
-        <button class="burst" onclick="startLoad('burst')">Burst · 40 req/s</button>
-        <button class="stop" onclick="stopLoad()">Stop</button>
-        <button onclick="resetMetrics()">Reset metrics</button>
-      </div>
-      <div class="small">Low/Medium/High chạy 25 giây; Burst chạy 12 giây. Có thể đổi preset bất kỳ lúc nào.</div>
+      <div class="badge"><span class="dot" id="experimentDot"></span><span id="experimentStatus">Idle</span></div>
     </div>
 
-    <div class="card">
-      <div class="row"><div><div class="label">Backend mode</div><div class="value" id="mode">...</div></div><div class="badge"><span id="autoText">Auto OFF</span></div></div>
-      <div class="controls">
-        <button onclick="setMode('serverless')">Serverless-like</button>
-        <button onclick="setMode('container')">Container</button>
-        <button class="primary" onclick="toggleAuto()">Bật/Tắt Auto Adapt</button>
-      </div>
-      <div class="small">Auto mode hiện dùng policy đơn giản để chứng minh cơ chế tự chuyển kiến trúc; sau này có thể thay bằng ML/RL.</div>
+    <div class="controls">
+      <button id="preset-low" class="low selected" onclick="selectPreset('low')">Low · 1 req/s</button>
+      <button id="preset-medium" class="medium" onclick="selectPreset('medium')">Medium · 5 req/s</button>
+      <button id="preset-high" class="high" onclick="selectPreset('high')">High · 15 req/s</button>
+      <button id="preset-burst" class="burst" onclick="selectPreset('burst')">Burst · 40 req/s</button>
+
+      <label>Custom RPS
+        <input id="customRps" type="number" min="0.1" max="2000" step="0.1" placeholder="e.g. 25" oninput="selectPreset('custom')" />
+      </label>
+      <label>Duration (s)
+        <input id="duration" type="number" min="1" max="3600" step="1" value="25" />
+      </label>
+      <label>Payload size
+        <input id="payloadSize" type="number" min="1" max="10000" step="1" value="100" />
+      </label>
+
+      <button class="start" onclick="startExperiment()">Start</button>
+      <button class="stop" onclick="stopExperiment()">Stop</button>
+      <button class="reset" onclick="resetExperiment()">Reset</button>
+    </div>
+    <div class="notice">Gateway chỉ phụ trách tạo tải, tổng hợp metric và hiển thị. Thuật toán chọn Server A/B/C được để thành điểm tích hợp riêng cho người phụ trách routing.</div>
+  </div>
+
+  <div class="section card">
+    <div class="row"><h2>Global metrics</h2><span class="small">Rolling window 10s</span></div>
+    <div class="global-grid">
+      <div class="metric"><div class="label">RPS</div><div class="value"><span id="rps">0</span> <span class="unit">req/s</span></div></div>
+      <div class="metric"><div class="label">Throughput</div><div class="value"><span id="throughput">0</span> <span class="unit">req/s</span></div></div>
+      <div class="metric"><div class="label">Average latency</div><div class="value"><span id="avg">0</span> <span class="unit">ms</span></div></div>
+      <div class="metric"><div class="label">P50</div><div class="value"><span id="p50">0</span> <span class="unit">ms</span></div></div>
+      <div class="metric"><div class="label">P95</div><div class="value"><span id="p95">0</span> <span class="unit">ms</span></div></div>
+      <div class="metric"><div class="label">P99</div><div class="value"><span id="p99">0</span> <span class="unit">ms</span></div></div>
+      <div class="metric"><div class="label">Error rate</div><div class="value"><span id="error">0</span><span class="unit">%</span></div></div>
     </div>
   </div>
 
-  <div class="grid">
-    <div class="card metric"><div class="label">Request rate</div><div class="value"><span id="rps">0</span> <span style="font-size:14px">req/s</span></div><div class="small">Rolling window 10s</div></div>
-    <div class="card metric"><div class="label">Throughput</div><div class="value"><span id="throughput">0</span> <span style="font-size:14px">req/s</span></div><div class="small">Request thành công</div></div>
-    <div class="card metric"><div class="label">Average latency</div><div class="value"><span id="avg">0</span> <span style="font-size:14px">ms</span></div><div class="small">Client → gateway → backend</div></div>
-    <div class="card metric"><div class="label">P95 latency</div><div class="value"><span id="p95">0</span> <span style="font-size:14px">ms</span></div><div class="small">95% request nhanh hơn mức này</div></div>
-    <div class="card metric"><div class="label">Active requests</div><div class="value" id="active">0</div><div class="small">Đang xử lý ngay lúc này</div></div>
-    <div class="card metric"><div class="label">Error rate</div><div class="value"><span id="error">0</span><span style="font-size:14px">%</span></div><div class="small">Trong 10 giây gần nhất</div></div>
-
-    <div class="card metric"><div class="label">P50 / P99</div><div class="value" style="font-size:22px"><span id="p50">0</span> / <span id="p99">0</span> ms</div><div class="small">Median / tail latency</div></div>
-    <div class="card metric"><div class="label">Server processing</div><div class="value"><span id="backendMs">0</span> <span style="font-size:14px">ms</span></div><div class="small">Thời gian backend xử lý</div></div>
-    <div class="card metric"><div class="label">Gateway overhead</div><div class="value"><span id="overhead">0</span> <span style="font-size:14px">ms</span></div><div class="small">HTTP + routing overhead</div></div>
-    <div class="card metric"><div class="label">CPU máy</div><div class="value"><span id="cpu">0</span><span style="font-size:14px">%</span></div><div class="small">System CPU utilization</div></div>
-    <div class="card metric"><div class="label">RAM máy</div><div class="value"><span id="ram">0</span><span style="font-size:14px">%</span></div><div class="small" id="ramDetail">-</div></div>
-    <div class="card metric"><div class="label">Total requests</div><div class="value" id="total">0</div><div class="small" id="successDetail">0 success / 0 failed</div></div>
+  <div class="section card">
+    <div class="row"><h2>Server metrics</h2><span class="small">A/B/C · request metric từ Gateway, CPU/RAM từ backend /metrics</span></div>
+    <div class="server-grid" id="serverGrid"></div>
   </div>
 
   <div class="charts">
-    <div class="card"><div class="row"><b>Request rate theo thời gian</b><span class="small">req/s</span></div><canvas id="rpsChart"></canvas></div>
-    <div class="card"><div class="row"><b>Latency theo thời gian</b><span class="small">P95 / Avg (ms)</span></div><canvas id="latencyChart"></canvas></div>
+    <div class="card"><div class="row"><b>RPS / Throughput</b><span class="small">req/s</span></div><canvas id="rpsChart"></canvas></div>
+    <div class="card"><div class="row"><b>Latency</b><span class="small">P95 / Avg (ms)</span></div><canvas id="latencyChart"></canvas></div>
   </div>
 
   <div class="charts">
-    <div class="card"><b>Chi tiết workload hiện tại</b><table><tbody>
-      <tr><th>Preset</th><td id="loadPreset">-</td></tr>
-      <tr><th>Target RPS</th><td id="loadTarget">0</td></tr>
-      <tr><th>Generated requests</th><td id="generated">0</td></tr>
-      <tr><th>Uptime</th><td id="uptime">0s</td></tr>
-    </tbody></table></div>
-    <div class="card"><b>Lịch sử chuyển backend</b><table><thead><tr><th>Thời điểm</th><th>Mode</th><th>Lý do</th></tr></thead><tbody id="historyBody"></tbody></table></div>
+    <div class="card">
+      <b>Current experiment</b>
+      <table><tbody>
+        <tr><th>Preset</th><td id="loadPreset">-</td></tr>
+        <tr><th>Target RPS</th><td id="loadTarget">0</td></tr>
+        <tr><th>Duration</th><td id="loadDuration">0 s</td></tr>
+        <tr><th>Payload size</th><td id="loadPayload">0</td></tr>
+        <tr><th>Generated</th><td id="generated">0</td></tr>
+      </tbody></table>
+    </div>
+    <div class="card">
+      <b>Totals</b>
+      <table><tbody>
+        <tr><th>Total requests</th><td id="total">0</td></tr>
+        <tr><th>Successful</th><td id="successful">0</td></tr>
+        <tr><th>Failed</th><td id="failed">0</td></tr>
+        <tr><th>Active requests</th><td id="active">0</td></tr>
+        <tr><th>Gateway uptime</th><td id="uptime">0 s</td></tr>
+      </tbody></table>
+    </div>
   </div>
 </div>
+
 <script>
+let selectedPreset = 'low';
 let lastMetrics = null;
 const $ = id => document.getElementById(id);
+const serverIds = ['A','B','C'];
 
-function drawLine(canvasId, history, keys, maxOverride=null) {
-  const c = document.getElementById(canvasId); const dpr = window.devicePixelRatio || 1;
-  const rect = c.getBoundingClientRect(); c.width = rect.width*dpr; c.height = rect.height*dpr;
-  const ctx = c.getContext('2d'); ctx.scale(dpr,dpr); const w=rect.width,h=rect.height;
+function fmt(value, digits=1){
+  if(value === null || value === undefined || Number.isNaN(Number(value))) return 'N/A';
+  return Number(value).toFixed(digits).replace(/\.0$/, '');
+}
+
+function selectPreset(name){
+  selectedPreset = name;
+  ['low','medium','high','burst'].forEach(p => {
+    const button = $('preset-'+p);
+    if(button) button.classList.toggle('selected', p === name);
+  });
+  if(name === 'low') $('duration').value = 25;
+  if(name === 'medium') $('duration').value = 25;
+  if(name === 'high') $('duration').value = 25;
+  if(name === 'burst') $('duration').value = 12;
+}
+
+function serverCard(server){
+  const onlineClass = server.online ? '' : 'offline';
+  const statusText = server.online ? 'ONLINE' : 'OFFLINE';
+  const cpu = fmt(server.cpu_percent);
+  const ram = fmt(server.ram_percent);
+  return `
+    <div class="card server-card">
+      <div class="row">
+        <div><div class="server-title">Server ${server.server_id}</div><div class="small">${server.url}</div></div>
+        <div class="badge"><span class="dot ${onlineClass}"></span><span>${statusText}</span></div>
+      </div>
+      <div class="server-metrics">
+        <div class="server-metric"><div class="label">RPS</div><div class="value">${fmt(server.rps,2)}</div></div>
+        <div class="server-metric"><div class="label">Throughput</div><div class="value">${fmt(server.throughput_rps,2)}</div></div>
+        <div class="server-metric"><div class="label">Avg latency</div><div class="value">${fmt(server.avg_latency_ms)} <span class="unit">ms</span></div></div>
+        <div class="server-metric"><div class="label">P50</div><div class="value">${fmt(server.p50_latency_ms)} <span class="unit">ms</span></div></div>
+        <div class="server-metric"><div class="label">P95</div><div class="value">${fmt(server.p95_latency_ms)} <span class="unit">ms</span></div></div>
+        <div class="server-metric"><div class="label">P99</div><div class="value">${fmt(server.p99_latency_ms)} <span class="unit">ms</span></div></div>
+        <div class="server-metric"><div class="label">CPU</div><div class="value">${cpu}${cpu==='N/A'?'':'%'}</div></div>
+        <div class="server-metric"><div class="label">RAM</div><div class="value">${ram}${ram==='N/A'?'':'%'}</div></div>
+        <div class="server-metric"><div class="label">Active</div><div class="value">${server.active_requests}</div></div>
+        <div class="server-metric"><div class="label">Error rate</div><div class="value">${fmt((server.error_rate||0)*100)}%</div></div>
+        <div class="server-metric"><div class="label">Total</div><div class="value">${server.totals.requests}</div></div>
+        <div class="server-metric"><div class="label">Success / Fail</div><div class="value">${server.totals.successful} / ${server.totals.failed}</div></div>
+      </div>
+    </div>`;
+}
+
+function drawLine(canvasId, history, keys){
+  const c=$(canvasId); const dpr=window.devicePixelRatio||1; const rect=c.getBoundingClientRect();
+  c.width=rect.width*dpr; c.height=rect.height*dpr;
+  const ctx=c.getContext('2d'); ctx.scale(dpr,dpr); const w=rect.width,h=rect.height;
   ctx.clearRect(0,0,w,h); ctx.strokeStyle='#27324a'; ctx.lineWidth=1;
-  for(let i=0;i<5;i++){ const y=10+i*(h-28)/4; ctx.beginPath();ctx.moveTo(38,y);ctx.lineTo(w-8,y);ctx.stroke(); }
-  if(!history.length) return;
+  for(let i=0;i<5;i++){const y=10+i*(h-28)/4;ctx.beginPath();ctx.moveTo(38,y);ctx.lineTo(w-8,y);ctx.stroke();}
+  if(!history || !history.length) return;
   const vals=[]; history.forEach(p=>keys.forEach(k=>vals.push(Number(p[k])||0)));
-  const max = maxOverride || Math.max(1,...vals)*1.15; const min=0;
-  const palette=['#75a7ff','#5ee6a8','#ffd166'];
-  keys.forEach((k,ki)=>{ctx.strokeStyle=palette[ki%palette.length];ctx.lineWidth=2;ctx.beginPath();history.forEach((p,i)=>{const x=38+(i/(Math.max(1,history.length-1)))*(w-50);const y=10+(1-((Number(p[k])||0)-min)/(max-min))*(h-28);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();});
+  const max=Math.max(1,...vals)*1.15; const palette=['#75a7ff','#5ee6a8','#ffd166'];
+  keys.forEach((k,ki)=>{ctx.strokeStyle=palette[ki%palette.length];ctx.lineWidth=2;ctx.beginPath();history.forEach((p,i)=>{const x=38+(i/Math.max(1,history.length-1))*(w-50);const y=10+(1-(Number(p[k])||0)/max)*(h-28);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();});
   ctx.fillStyle='#91a0bd';ctx.font='11px system-ui';ctx.fillText(max.toFixed(max>20?0:1),4,16);ctx.fillText('0',18,h-12);
 }
+
 async function refresh(){
   try{
-    const m=await fetch('/metrics-json').then(r=>r.json()); lastMetrics=m;
-    $('mode').textContent=m.current_mode; $('autoText').textContent=m.auto_adapt?'Auto ON':'Auto OFF';
-    $('rps').textContent=m.rps; $('throughput').textContent=m.throughput_rps; $('avg').textContent=m.avg_latency_ms; $('p95').textContent=m.p95_latency_ms;
-    $('p50').textContent=m.p50_latency_ms; $('p99').textContent=m.p99_latency_ms; $('active').textContent=m.active_requests;
-    $('error').textContent=(m.error_rate*100).toFixed(1); $('backendMs').textContent=m.avg_backend_process_ms; $('overhead').textContent=m.avg_gateway_overhead_ms;
-    $('cpu').textContent=m.system.cpu_percent; $('ram').textContent=m.system.memory_percent; $('ramDetail').textContent=`${m.system.memory_used_gb} / ${m.system.memory_total_gb} GB`;
-    $('total').textContent=m.totals.requests; $('successDetail').textContent=`${m.totals.successful} success / ${m.totals.failed} failed`;
-    $('loadStatus').textContent=m.load.running?`Running: ${m.load.preset}`:'Idle'; $('loadStatus').className=m.load.running?'load-running':'status';
-    $('loadPreset').textContent=m.load.preset||'-'; $('loadTarget').textContent=m.load.target_rps; $('generated').textContent=m.load.generated; $('uptime').textContent=Math.round(m.totals.uptime_s)+'s';
-    $('historyBody').innerHTML=[...m.mode_history].reverse().map(x=>`<tr><td>${new Date(x.at*1000).toLocaleTimeString()}</td><td>${x.mode}</td><td>${x.reason}</td></tr>`).join('');
-    drawLine('rpsChart',m.history,['rps']); drawLine('latencyChart',m.history,['p95','avg']);
-  }catch(e){ $('loadStatus').textContent='Disconnected'; }
+    const response = await fetch('/metrics-json');
+    if(!response.ok) throw new Error('metrics unavailable');
+    const m = await response.json(); lastMetrics = m;
+    $('rps').textContent=m.rps; $('throughput').textContent=m.throughput_rps;
+    $('avg').textContent=m.avg_latency_ms; $('p50').textContent=m.p50_latency_ms;
+    $('p95').textContent=m.p95_latency_ms; $('p99').textContent=m.p99_latency_ms;
+    $('error').textContent=(m.error_rate*100).toFixed(1);
+    $('total').textContent=m.totals.requests; $('successful').textContent=m.totals.successful;
+    $('failed').textContent=m.totals.failed; $('active').textContent=m.active_requests;
+    $('uptime').textContent=Math.round(m.totals.uptime_s)+' s';
+    $('loadPreset').textContent=m.load.preset||'-'; $('loadTarget').textContent=m.load.target_rps;
+    $('loadDuration').textContent=m.load.duration_s+' s'; $('loadPayload').textContent=m.load.payload_size;
+    $('generated').textContent=m.load.generated;
+
+    const running = !!m.load.running;
+    $('experimentStatus').textContent = running ? `Running · ${m.load.target_rps} req/s` : 'Idle';
+    $('experimentDot').className = running ? 'dot' : 'dot unknown';
+
+    $('serverGrid').innerHTML = serverIds.map(id=>serverCard(m.servers[id])).join('');
+    drawLine('rpsChart',m.history,['rps','throughput']);
+    drawLine('latencyChart',m.history,['p95','avg']);
+  }catch(e){
+    $('experimentStatus').textContent='Gateway disconnected';
+    $('experimentDot').className='dot offline';
+  }
 }
-async function startLoad(preset){await fetch('/load/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});refresh();}
-async function stopLoad(){await fetch('/load/stop',{method:'POST'});refresh();}
-async function resetMetrics(){await fetch('/reset',{method:'POST'});refresh();}
-async function setMode(m){await fetch('/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:m,reason:'manual-ui'})});refresh();}
-async function toggleAuto(){const enabled=!(lastMetrics&&lastMetrics.auto_adapt);await fetch('/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});refresh();}
-setInterval(refresh,1000);refresh();window.addEventListener('resize',()=>lastMetrics&&refresh());
+
+async function startExperiment(){
+  const duration = Number($('duration').value || 25);
+  const payload = Number($('payloadSize').value || 100);
+  const body = {duration_s:duration,payload_size:payload};
+  if(selectedPreset === 'custom'){
+    const rps = Number($('customRps').value);
+    if(!rps || rps <= 0){ alert('Nhập Custom RPS > 0'); return; }
+    body.custom_rps = rps;
+  } else {
+    body.preset = selectedPreset;
+  }
+  const r = await fetch('/experiment/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok){ alert(await r.text()); }
+  refresh();
+}
+
+async function stopExperiment(){
+  await fetch('/experiment/stop',{method:'POST'}); refresh();
+}
+async function resetExperiment(){
+  await fetch('/experiment/reset',{method:'POST'}); refresh();
+}
+
+setInterval(refresh,1000); refresh();
+window.addEventListener('resize',()=>lastMetrics&&refresh());
 </script>
 </body>
 </html>
