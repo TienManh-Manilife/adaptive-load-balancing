@@ -1,3 +1,4 @@
+from balancer import LoadBalancer
 import asyncio
 import os
 import statistics
@@ -21,11 +22,19 @@ app = FastAPI(title="Distributed Cloud Performance Gateway")
 #   GET  /health
 #   POST /work
 #   GET  /metrics    (CPU/RAM/active requests/etc.; optional while integrating)
+
+# Khoi tao Load Balancer boi Toan
 BACKENDS = {
     "A": os.getenv("BACKEND_A_URL", "http://127.0.0.1:8001"),
     "B": os.getenv("BACKEND_B_URL", "http://127.0.0.1:8002"),
     "C": os.getenv("BACKEND_C_URL", "http://127.0.0.1:8003"),
 }
+
+# khoi tao bo dieu phoi load balancer
+lb = LoadBalancer(list(BACKENDS.keys()))
+
+
+# Khoi tao Load Balancer boi Toan (dat dung sau BACKENDS)
 SELF_URL = os.getenv("SELF_URL", "http://127.0.0.1:8000")
 DEFAULT_BACKEND = os.getenv("DEFAULT_BACKEND", "A").upper()
 
@@ -196,13 +205,19 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
 # Routing integration point for Person 3
 # ---------------------------------------------------------------------------
 def select_backend() -> str:
-    """Return A/B/C.
+    return lb.select(server_remote_metrics)
 
-    This project intentionally does NOT implement Round Robin, Random,
-    Least Response Time, or Least Connections here. Person 3 can replace
-    only this function (or call their routing module from it).
-    """
-    return DEFAULT_BACKEND if DEFAULT_BACKEND in BACKENDS else "A"
+@app.post("/algorithm/{name}")
+def set_algorithm(name: str):
+    success = lb.set_algorithm(name)
+    if not success:
+        raise HTTPException(status_code=400, detail="Invalid algorithm")
+    return {"status": "success", "current_algorithm": lb.algorithm}
+
+@app.get("/algorithm")
+def get_algorithm():
+    return {"current_algorithm": lb.algorithm, "stats": {"active_conns": lb.active_conns, "rt_ema": lb.response_times}}
+
 
 
 async def _poll_backend(server_id: str, client: httpx.AsyncClient):
@@ -280,6 +295,8 @@ async def work(body: WorkRequest):
     global active_requests, total_requests, successful_requests, failed_requests
 
     server_id = select_backend()
+    lb.record_start(server_id)
+    _t0 = time.perf_counter()
     if server_id not in BACKENDS:
         raise HTTPException(status_code=503, detail=f"Unknown backend selected: {server_id}")
 

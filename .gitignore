@@ -4,3 +4,6 @@ adaptive-cloud-key.pem
 documents/
 
 __pycache__
+.venv/
+__pycache__/
+*.pyc
