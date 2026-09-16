@@ -1,69 +1,113 @@
 import random
-import time
-from typing import Dict, List, Any
+from typing import Any, Dict, List, Optional
+
 
 class LoadBalancer:
+    VALID_ALGORITHMS = (
+        "round_robin",
+        "random",
+        "least_connections",
+        "least_response_time",
+    )
+
     def __init__(self, backends: List[str]):
-        self.backends = backends
+        if not backends:
+            raise ValueError("At least one backend is required")
+        self.backends = list(backends)
         self.algorithm = "round_robin"
         self.rr_index = 0
-        # dem connection dang xu ly tren tung backend
         self.active_conns: Dict[str, int] = {b: 0 for b in backends}
-        # tinh response time trung binh luu lai
-        self.response_times: Dict[str, float] = {b: 0.05 for b in backends}
+        # None means that backend has not completed a request yet.
+        self.response_times: Dict[str, Optional[float]] = {b: None for b in backends}
+
+    @staticmethod
+    def _normalize_algorithm(algo: str) -> str:
+        return algo.strip().lower().replace("-", "_").replace(" ", "_")
 
     def set_algorithm(self, algo: str) -> bool:
-        valid_algos = ["round_robin", "random", "least_connections", "least_response_time"]
-        if algo in valid_algos:
-            self.algorithm = algo
+        normalized = self._normalize_algorithm(algo)
+        if normalized in self.VALID_ALGORITHMS:
+            self.algorithm = normalized
             return True
         return False
 
-    def select(self, server_remote_metrics: Dict[str, Any] = None) -> str:
-        # chi lay nhung server con song
-        available = self.backends
-        if server_remote_metrics:
-            alive = [
-                b for b in self.backends 
-                if server_remote_metrics.get(b, {}).get("online", True)
-            ]
-            if alive:
-                available = alive
+    def _available(self, server_remote_metrics: Optional[Dict[str, Any]]) -> List[str]:
+        if not server_remote_metrics:
+            return list(self.backends)
+
+        alive = [
+            b
+            for b in self.backends
+            if server_remote_metrics.get(b, {}).get("online") is True
+        ]
+        # During startup the health sampler may not have run yet. Fall back to
+        # all configured backends so the Gateway can still attempt requests.
+        return alive or list(self.backends)
+
+    def _round_robin_from(self, available: List[str]) -> str:
+        # Keep round robin deterministic even when some servers are offline.
+        for _ in range(len(self.backends)):
+            candidate = self.backends[self.rr_index % len(self.backends)]
+            self.rr_index = (self.rr_index + 1) % len(self.backends)
+            if candidate in available:
+                return candidate
+        return available[0]
+
+    def select(self, server_remote_metrics: Optional[Dict[str, Any]] = None) -> str:
+        available = self._available(server_remote_metrics)
 
         if self.algorithm == "random":
             return random.choice(available)
 
-        elif self.algorithm == "least_connections":
-            # chon node it request nhat
-            def get_conns(b):
-                if server_remote_metrics and b in server_remote_metrics:
-                    m = server_remote_metrics[b].get("metrics", {})
-                    if "active_requests" in m:
-                        return m["active_requests"]
-                return self.active_conns.get(b, 0)
-            return min(available, key=get_conns)
+        if self.algorithm == "least_connections":
+            minimum = min(self.active_conns.get(b, 0) for b in available)
+            tied = [b for b in available if self.active_conns.get(b, 0) == minimum]
+            return self._round_robin_from(tied)
 
-        elif self.algorithm == "least_response_time":
-            # uu tien node phan hoi nhanh nhat
-            def get_rt(b):
-                if server_remote_metrics and b in server_remote_metrics:
-                    m = server_remote_metrics[b].get("metrics", {})
-                    if "processing_time_ms" in m:
-                        return m["processing_time_ms"]
-                return self.response_times.get(b, 0.05)
-            return min(available, key=get_rt)
+        if self.algorithm == "least_response_time":
+            # First gather one observation from each backend. When several are
+            # still unmeasured, prefer the one with fewer active requests.
+            unmeasured = [b for b in available if self.response_times.get(b) is None]
+            if unmeasured:
+                minimum = min(self.active_conns.get(b, 0) for b in unmeasured)
+                tied = [b for b in unmeasured if self.active_conns.get(b, 0) == minimum]
+                return self._round_robin_from(tied)
 
-        else:
-            # mac dinh chay xoay vong round robin
-            choice = available[self.rr_index % len(available)]
-            self.rr_index = (self.rr_index + 1) % len(available)
-            return choice
+            # Response time is Gateway-observed end-to-end latency (EMA). Use
+            # active connections as a tie breaker so a fast node is not flooded.
+            return min(
+                available,
+                key=lambda b: (
+                    self.response_times.get(b) or float("inf"),
+                    self.active_conns.get(b, 0),
+                ),
+            )
 
-    def record_start(self, backend: str):
+        return self._round_robin_from(available)
+
+    def record_start(self, backend: str) -> None:
         self.active_conns[backend] = self.active_conns.get(backend, 0) + 1
 
-    def record_finish(self, backend: str, duration_sec: float):
-        self.active_conns[backend] = max(0, self.active_conns.get(backend, 1) - 1)
-        # cong thuc ema lam min thoi gian phan hoi
-        old_rt = self.response_times.get(backend, 0.05)
-        self.response_times[backend] = 0.8 * old_rt + 0.2 * duration_sec
+    def record_finish(self, backend: str, duration_sec: float) -> None:
+        self.active_conns[backend] = max(0, self.active_conns.get(backend, 0) - 1)
+        old_rt = self.response_times.get(backend)
+        if old_rt is None:
+            self.response_times[backend] = duration_sec
+        else:
+            self.response_times[backend] = 0.8 * old_rt + 0.2 * duration_sec
+
+    def reset_stats(self) -> None:
+        self.rr_index = 0
+        self.active_conns = {b: 0 for b in self.backends}
+        self.response_times = {b: None for b in self.backends}
+
+    def snapshot(self) -> dict:
+        return {
+            "current_algorithm": self.algorithm,
+            "available_algorithms": list(self.VALID_ALGORITHMS),
+            "active_conns": dict(self.active_conns),
+            "response_time_ema_ms": {
+                b: (round(v * 1000.0, 2) if v is not None else None)
+                for b, v in self.response_times.items()
+            },
+        }

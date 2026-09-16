@@ -5,7 +5,7 @@ import statistics
 import time
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, Optional
+from typing import Deque, Dict, Optional, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -76,6 +76,7 @@ load_state = {
     "target_rps": 0.0,
     "duration_s": 0.0,
     "payload_size": 100,
+    "workload": "light",
     "started_at": None,
     "generated": 0,
 }
@@ -83,6 +84,7 @@ load_state = {
 
 class WorkRequest(BaseModel):
     payload_size: int = Field(default=100, ge=1, le=10000)
+    workload: Literal["light", "medium", "heavy"] = "light"
 
 
 class ExperimentRequest(BaseModel):
@@ -90,6 +92,7 @@ class ExperimentRequest(BaseModel):
     custom_rps: Optional[float] = Field(default=None, gt=0, le=2000)
     duration_s: Optional[float] = Field(default=None, gt=0, le=3600)
     payload_size: Optional[int] = Field(default=None, ge=1, le=10000)
+    workload: Literal["light", "medium", "heavy"] = "light"
 
 
 LOAD_PRESETS = {
@@ -154,11 +157,17 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
     remote = server_remote_metrics[server_id]
     metrics = remote.get("metrics") if isinstance(remote.get("metrics"), dict) else {}
 
-    # CPU/RAM/active values belong to Person 1's backend /metrics endpoint.
-    # Several common field names are accepted to make integration easier.
     cpu = _extract_number(metrics, "cpu_percent", "cpu", "cpu_usage")
     ram = _extract_number(metrics, "ram_percent", "memory_percent", "ram", "memory_usage")
+    ram_mb = _extract_number(metrics, "ram_mb", "memory_mb")
     remote_active = _extract_number(metrics, "active_requests", "active")
+    processing_ms = _extract_number(
+        metrics,
+        "avg_processing_time_ms",
+        "processing_time_ms",
+    )
+    backend_request_count = _extract_number(metrics, "request_count", "requests")
+    backend_error_count = _extract_number(metrics, "error_count", "errors")
 
     return {
         "server_id": server_id,
@@ -170,7 +179,11 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
         **observed,
         "active_requests": int(remote_active) if remote_active is not None else server_active_requests[server_id],
         "cpu_percent": round(float(cpu), 1) if cpu is not None else None,
-        "ram_percent": round(float(ram), 1) if ram is not None else None,
+        "ram_percent": round(float(ram), 2) if ram is not None else None,
+        "ram_mb": round(float(ram_mb), 2) if ram_mb is not None else None,
+        "avg_processing_time_ms": round(float(processing_ms), 2) if processing_ms is not None else None,
+        "backend_request_count": int(backend_request_count) if backend_request_count is not None else None,
+        "backend_error_count": int(backend_error_count) if backend_error_count is not None else None,
         "totals": dict(server_totals[server_id]),
         "backend_metrics": metrics,
     }
@@ -191,6 +204,7 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
             "uptime_s": round(now - started_at, 1),
         },
         "load": dict(load_state),
+        "routing": lb.snapshot(),
         "servers": {
             server_id: server_snapshot(server_id, now)
             for server_id in BACKENDS
@@ -209,14 +223,20 @@ def select_backend() -> str:
 
 @app.post("/algorithm/{name}")
 def set_algorithm(name: str):
-    success = lb.set_algorithm(name)
-    if not success:
-        raise HTTPException(status_code=400, detail="Invalid algorithm")
-    return {"status": "success", "current_algorithm": lb.algorithm}
+    if not lb.set_algorithm(name):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Invalid algorithm",
+                "valid": list(lb.VALID_ALGORITHMS),
+            },
+        )
+    return {"status": "success", **lb.snapshot()}
+
 
 @app.get("/algorithm")
 def get_algorithm():
-    return {"current_algorithm": lb.algorithm, "stats": {"active_conns": lb.active_conns, "rt_ema": lb.response_times}}
+    return lb.snapshot()
 
 
 
@@ -241,7 +261,13 @@ async def _poll_backend(server_id: str, client: httpx.AsyncClient):
         metrics_response = await client.get(f"{base_url}/metrics", timeout=1.5)
         if metrics_response.status_code < 400:
             data = metrics_response.json()
-            record["metrics"] = data if isinstance(data, dict) else None
+            if isinstance(data, dict):
+                # Accept both the new flat contract and the previous nested
+                # {"metrics": {...}} shape during integration.
+                nested = data.get("metrics")
+                record["metrics"] = nested if isinstance(nested, dict) else data
+            else:
+                record["metrics"] = None
         else:
             record["metrics"] = None
     except Exception:
@@ -295,24 +321,31 @@ async def work(body: WorkRequest):
     global active_requests, total_requests, successful_requests, failed_requests
 
     server_id = select_backend()
-    lb.record_start(server_id)
-    _t0 = time.perf_counter()
     if server_id not in BACKENDS:
         raise HTTPException(status_code=503, detail=f"Unknown backend selected: {server_id}")
 
     started = time.perf_counter()
+    lb.record_start(server_id)
     active_requests += 1
     server_active_requests[server_id] += 1
     total_requests += 1
     server_totals[server_id]["requests"] += 1
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(f"{BACKENDS[server_id]}/work", json=body.model_dump())
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(
+                f"{BACKENDS[server_id]}/work",
+                json=body.model_dump(),
+            )
 
         latency_ms = (time.perf_counter() - started) * 1000.0
         ok = response.status_code < 400
-        event = {"at": time.time(), "latency_ms": latency_ms, "ok": ok, "server_id": server_id}
+        event = {
+            "at": time.time(),
+            "latency_ms": latency_ms,
+            "ok": ok,
+            "server_id": server_id,
+        }
         request_events.append(event)
         server_events[server_id].append(event)
 
@@ -323,6 +356,7 @@ async def work(body: WorkRequest):
             return {
                 **data,
                 "server_id": server_id,
+                "routing_algorithm": lb.algorithm,
                 "total_latency_ms": round(latency_ms, 2),
             }
 
@@ -334,21 +368,28 @@ async def work(body: WorkRequest):
         failed_requests += 1
         server_totals[server_id]["failed"] += 1
         latency_ms = (time.perf_counter() - started) * 1000.0
-        event = {"at": time.time(), "latency_ms": latency_ms, "ok": False, "server_id": server_id}
+        event = {
+            "at": time.time(),
+            "latency_ms": latency_ms,
+            "ok": False,
+            "server_id": server_id,
+        }
         request_events.append(event)
         server_events[server_id].append(event)
-        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}")
+        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}") from exc
     finally:
-        active_requests -= 1
-        server_active_requests[server_id] -= 1
+        duration_sec = time.perf_counter() - started
+        lb.record_finish(server_id, duration_sec)
+        active_requests = max(0, active_requests - 1)
+        server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
 
 
-async def _fire_one(client: httpx.AsyncClient, payload_size: int):
+async def _fire_one(client: httpx.AsyncClient, payload_size: int, workload: str):
     try:
         await client.post(
             f"{SELF_URL}/work",
-            json={"payload_size": payload_size},
-            timeout=12.0,
+            json={"payload_size": payload_size, "workload": workload},
+            timeout=18.0,
         )
     except Exception:
         # /work already records gateway-visible failures when possible.
@@ -362,6 +403,7 @@ def _resolve_experiment(body: ExperimentRequest) -> dict:
             "rps": float(body.custom_rps),
             "duration": float(body.duration_s or 25.0),
             "payload_size": int(body.payload_size or 100),
+            "workload": body.workload,
         }
 
     preset = (body.preset or "").lower()
@@ -375,7 +417,7 @@ def _resolve_experiment(body: ExperimentRequest) -> dict:
         config["duration"] = float(body.duration_s)
     if body.payload_size is not None:
         config["payload_size"] = int(body.payload_size)
-    return {"preset": preset, **config}
+    return {"preset": preset, **config, "workload": body.workload}
 
 
 async def _load_runner(config: dict):
@@ -385,6 +427,7 @@ async def _load_runner(config: dict):
         "target_rps": config["rps"],
         "duration_s": config["duration"],
         "payload_size": config["payload_size"],
+        "workload": config["workload"],
         "started_at": time.time(),
         "generated": 0,
     })
@@ -394,28 +437,37 @@ async def _load_runner(config: dict):
     next_fire = time.perf_counter()
     pending = set()
 
-    async with httpx.AsyncClient() as client:
-        while time.perf_counter() < end_at and load_state["running"]:
-            now = time.perf_counter()
-            if now < next_fire:
-                await asyncio.sleep(next_fire - now)
-                continue
+    try:
+        async with httpx.AsyncClient() as client:
+            while time.perf_counter() < end_at and load_state["running"]:
+                now = time.perf_counter()
+                if now < next_fire:
+                    await asyncio.sleep(next_fire - now)
+                    continue
 
-            task = asyncio.create_task(_fire_one(client, config["payload_size"]))
-            pending.add(task)
-            task.add_done_callback(pending.discard)
-            load_state["generated"] += 1
-            next_fire += interval
+                task = asyncio.create_task(
+                    _fire_one(client, config["payload_size"], config["workload"])
+                )
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+                load_state["generated"] += 1
+                next_fire += interval
 
-            # If the event loop falls far behind, do not create an unbounded burst
-            # attempting to "catch up" every missed scheduling slot.
-            if next_fire < time.perf_counter() - 1.0:
-                next_fire = time.perf_counter()
+                # If the event loop falls far behind, do not create an unbounded burst
+                # attempting to "catch up" every missed scheduling slot.
+                if next_fire < time.perf_counter() - 1.0:
+                    next_fire = time.perf_counter()
 
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+    except asyncio.CancelledError:
+        for task in list(pending):
+            task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-
-    load_state["running"] = False
+        raise
+    finally:
+        load_state["running"] = False
 
 
 async def _cancel_load_task():
@@ -445,11 +497,20 @@ async def stop_experiment():
     return {"stopped": True}
 
 
+async def _reset_backend_counters():
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        await asyncio.gather(
+            *(client.post(f"{url}/reset") for url in BACKENDS.values()),
+            return_exceptions=True,
+        )
+
+
 @app.post("/experiment/reset")
 async def reset_experiment():
     global total_requests, successful_requests, failed_requests, active_requests
 
     await _cancel_load_task()
+    await _reset_backend_counters()
     request_events.clear()
     metric_history.clear()
     for events in server_events.values():
@@ -462,6 +523,7 @@ async def reset_experiment():
     for server_id in BACKENDS:
         server_active_requests[server_id] = 0
         server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
+    lb.reset_stats()
 
     load_state.update({
         "running": False,
@@ -469,6 +531,7 @@ async def reset_experiment():
         "target_rps": 0.0,
         "duration_s": 0.0,
         "payload_size": 100,
+        "workload": "light",
         "started_at": None,
         "generated": 0,
     })

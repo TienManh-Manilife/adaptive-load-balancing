@@ -25,8 +25,10 @@
     button.selected { outline:2px solid var(--accent); border-color:var(--accent); }
     button.low { background:#15392f; } button.medium { background:#3d341a; } button.high { background:#452735; } button.burst { background:#482545; }
     button.start { background:#244985; } button.stop { background:#44202a; } button.reset { background:#2a3040; }
-    input { background:#0d1528; border:1px solid #344360; color:var(--text); padding:9px 10px; border-radius:8px; width:110px; outline:none; }
-    input:focus { border-color:var(--accent); }
+    input,select { background:#0d1528; border:1px solid #344360; color:var(--text); padding:9px 10px; border-radius:8px; min-width:110px; outline:none; }
+    input { width:110px; }
+    select { width:auto; cursor:pointer; }
+    input:focus,select:focus { border-color:var(--accent); }
     label { display:flex; flex-direction:column; gap:5px; color:var(--muted); font-size:12px; }
     .badge { display:inline-flex; align-items:center; gap:7px; background:#19243f; border:1px solid #2e3c5c; padding:7px 10px; border-radius:999px; font-size:13px; }
     .dot { width:9px; height:9px; border-radius:50%; background:var(--good); box-shadow:0 0 10px var(--good); }
@@ -87,12 +89,27 @@
       <label>Payload size
         <input id="payloadSize" type="number" min="1" max="10000" step="1" value="100" />
       </label>
+      <label>Backend workload
+        <select id="workloadType">
+          <option value="light">Light</option>
+          <option value="medium">Medium</option>
+          <option value="heavy">Heavy</option>
+        </select>
+      </label>
+      <label>Routing algorithm
+        <select id="routingAlgorithm" onchange="setRoutingAlgorithm(this.value)">
+          <option value="round_robin">Round Robin</option>
+          <option value="random">Random</option>
+          <option value="least_connections">Least Connections</option>
+          <option value="least_response_time">Least Response Time</option>
+        </select>
+      </label>
 
       <button class="start" onclick="startExperiment()">Start</button>
       <button class="stop" onclick="stopExperiment()">Stop</button>
       <button class="reset" onclick="resetExperiment()">Reset</button>
     </div>
-    <div class="notice">Gateway chỉ phụ trách tạo tải, tổng hợp metric và hiển thị. Thuật toán chọn Server A/B/C được để thành điểm tích hợp riêng cho người phụ trách routing.</div>
+    <div class="notice">Routing policy được áp dụng ngay khi chọn, không cần restart Gateway. Low/Medium/High/Burst là mức RPS; Backend workload Light/Medium/Heavy là độ nặng của từng request.</div>
   </div>
 
   <div class="section card">
@@ -126,6 +143,8 @@
         <tr><th>Target RPS</th><td id="loadTarget">0</td></tr>
         <tr><th>Duration</th><td id="loadDuration">0 s</td></tr>
         <tr><th>Payload size</th><td id="loadPayload">0</td></tr>
+        <tr><th>Backend workload</th><td id="loadWorkload">light</td></tr>
+        <tr><th>Routing algorithm</th><td id="loadAlgorithm">round_robin</td></tr>
         <tr><th>Generated</th><td id="generated">0</td></tr>
       </tbody></table>
     </div>
@@ -185,10 +204,13 @@ function serverCard(server){
         <div class="server-metric"><div class="label">P99</div><div class="value">${fmt(server.p99_latency_ms)} <span class="unit">ms</span></div></div>
         <div class="server-metric"><div class="label">CPU</div><div class="value">${cpu}${cpu==='N/A'?'':'%'}</div></div>
         <div class="server-metric"><div class="label">RAM</div><div class="value">${ram}${ram==='N/A'?'':'%'}</div></div>
+        <div class="server-metric"><div class="label">RAM MB</div><div class="value">${fmt(server.ram_mb)} <span class="unit">MB</span></div></div>
         <div class="server-metric"><div class="label">Active</div><div class="value">${server.active_requests}</div></div>
+        <div class="server-metric"><div class="label">Processing</div><div class="value">${fmt(server.avg_processing_time_ms)} <span class="unit">ms</span></div></div>
         <div class="server-metric"><div class="label">Error rate</div><div class="value">${fmt((server.error_rate||0)*100)}%</div></div>
-        <div class="server-metric"><div class="label">Total</div><div class="value">${server.totals.requests}</div></div>
-        <div class="server-metric"><div class="label">Success / Fail</div><div class="value">${server.totals.successful} / ${server.totals.failed}</div></div>
+        <div class="server-metric"><div class="label">Gateway total</div><div class="value">${server.totals.requests}</div></div>
+        <div class="server-metric"><div class="label">Gateway success/fail</div><div class="value">${server.totals.successful} / ${server.totals.failed}</div></div>
+        <div class="server-metric"><div class="label">Backend requests/errors</div><div class="value">${fmt(server.backend_request_count,0)} / ${fmt(server.backend_error_count,0)}</div></div>
       </div>
     </div>`;
 }
@@ -220,7 +242,11 @@ async function refresh(){
     $('uptime').textContent=Math.round(m.totals.uptime_s)+' s';
     $('loadPreset').textContent=m.load.preset||'-'; $('loadTarget').textContent=m.load.target_rps;
     $('loadDuration').textContent=m.load.duration_s+' s'; $('loadPayload').textContent=m.load.payload_size;
+    $('loadWorkload').textContent=m.load.workload||'light';
     $('generated').textContent=m.load.generated;
+    const algorithm = (m.routing && m.routing.current_algorithm) || 'round_robin';
+    $('loadAlgorithm').textContent=algorithm;
+    if(document.activeElement !== $('routingAlgorithm')) $('routingAlgorithm').value=algorithm;
 
     const running = !!m.load.running;
     $('experimentStatus').textContent = running ? `Running · ${m.load.target_rps} req/s` : 'Idle';
@@ -235,10 +261,21 @@ async function refresh(){
   }
 }
 
+async function setRoutingAlgorithm(name){
+  const r = await fetch('/algorithm/'+encodeURIComponent(name), {method:'POST'});
+  if(!r.ok){
+    alert('Không đổi được thuật toán: '+await r.text());
+    await refresh();
+    return;
+  }
+  await refresh();
+}
+
 async function startExperiment(){
   const duration = Number($('duration').value || 25);
   const payload = Number($('payloadSize').value || 100);
-  const body = {duration_s:duration,payload_size:payload};
+  const workload = $('workloadType').value || 'light';
+  const body = {duration_s:duration,payload_size:payload,workload:workload};
   if(selectedPreset === 'custom'){
     const rps = Number($('customRps').value);
     if(!rps || rps <= 0){ alert('Nhập Custom RPS > 0'); return; }
