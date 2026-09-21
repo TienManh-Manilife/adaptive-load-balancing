@@ -1,4 +1,4 @@
-This is XeTeX, Version 3.141592653-2.6-0.999997 (MiKTeX 25.12) (preloaded format=xelatex 2026.8.29)  13 SEP 2026 19:10
+This is XeTeX, Version 3.141592653-2.6-0.999997 (MiKTeX 25.12) (preloaded format=xelatex 2026.8.29)  21 SEP 2026 22:17
 entering extended mode
  restricted \write18 enabled.
  file:line:error style messages enabled.
@@ -875,7 +875,13 @@ File: umsb.fd 2013/01/14 v3.01 AMS symbols B
 \openout5 = `G17_week_1.toc'.
 
  [1]
-[2] [3] [4] (G17_week_1.aux)
+[2] [3]
+Overfull \hbox (14.95528pt too wide) in paragraph at lines 193--195
+[]\TU/TimesNewRoman(0)/m/n/12 Một số thuật toán phổ biến: Round Robin, Random, 
+Least Response Time, Least Connections. 
+ []
+
+[4] (G17_week_1.aux)
  ***********
 LaTeX2e <2025-11-01>
 L3 programming layer <2025-12-24>
@@ -886,7 +892,7 @@ Package rerunfilecheck Info: File `G17_week_1.out' has not changed.
 Here is how much of TeX's memory you used:
  24931 strings out of 402987
  502404 string characters out of 5453906
- 963009 words of memory out of 5000000
+ 964009 words of memory out of 5000000
  53261 multiletter control sequences out of 15000+600000
  634018 words of font info for 85 fonts, out of 8000000 for 9000
  1348 hyphenation exceptions out of 8191
