@@ -15,6 +15,7 @@ class LoadBalancer:
             raise ValueError("At least one backend is required")
         self.backends = list(backends)
         self.algorithm = "round_robin"
+        self.rng = random.Random()
         self.rr_index = 0
         self.active_conns: Dict[str, int] = {b: 0 for b in backends}
         # None means that backend has not completed a request yet.
@@ -42,7 +43,7 @@ class LoadBalancer:
         ]
         # During startup the health sampler may not have run yet. Fall back to
         # all configured backends so the Gateway can still attempt requests.
-        return alive or list(self.backends)
+        return alive
 
     def _round_robin_from(self, available: List[str]) -> str:
         # Keep round robin deterministic even when some servers are offline.
@@ -55,9 +56,11 @@ class LoadBalancer:
 
     def select(self, server_remote_metrics: Optional[Dict[str, Any]] = None) -> str:
         available = self._available(server_remote_metrics)
+        if not available:
+            return ""
 
         if self.algorithm == "random":
-            return random.choice(available)
+            return self.rng.choice(available)
 
         if self.algorithm == "least_connections":
             minimum = min(self.active_conns.get(b, 0) for b in available)
@@ -95,6 +98,9 @@ class LoadBalancer:
             self.response_times[backend] = duration_sec
         else:
             self.response_times[backend] = 0.8 * old_rt + 0.2 * duration_sec
+
+    def set_seed(self, seed: int) -> None:
+        self.rng.seed(seed)
 
     def reset_stats(self) -> None:
         self.rr_index = 0

@@ -70,6 +70,7 @@ server_remote_metrics: Dict[str, dict] = {
 }
 
 load_task: Optional[asyncio.Task] = None
+backend_client: Optional[httpx.AsyncClient] = None
 load_state = {
     "running": False,
     "preset": None,
@@ -79,6 +80,8 @@ load_state = {
     "workload": "light",
     "started_at": None,
     "generated": 0,
+    "client_completed": 0,
+    "client_failed": 0,
 }
 
 
@@ -239,6 +242,12 @@ def get_algorithm():
     return lb.snapshot()
 
 
+@app.post("/benchmark/seed/{seed}")
+def set_benchmark_seed(seed: int):
+    lb.set_seed(seed)
+    return {"seed": seed, "ok": True}
+
+
 
 async def _poll_backend(server_id: str, client: httpx.AsyncClient):
     base_url = BACKENDS[server_id]
@@ -279,6 +288,9 @@ async def _poll_backend(server_id: str, client: httpx.AsyncClient):
 
 @app.on_event("startup")
 async def startup_tasks():
+    global backend_client
+    backend_client = httpx.AsyncClient(timeout=httpx.Timeout(15.0), limits=httpx.Limits(max_connections=500, max_keepalive_connections=100))
+
     async def sampler():
         async with httpx.AsyncClient() as client:
             while True:
@@ -297,7 +309,18 @@ async def startup_tasks():
                 })
                 await asyncio.sleep(1)
 
-    asyncio.create_task(sampler())
+    app.state.sampler_task = asyncio.create_task(sampler())
+
+
+@app.on_event("shutdown")
+async def close_clients():
+    await _cancel_load_task()
+    task = getattr(app.state, "sampler_task", None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    if backend_client is not None:
+        await backend_client.aclose()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -322,7 +345,9 @@ async def work(body: WorkRequest):
 
     server_id = select_backend()
     if server_id not in BACKENDS:
-        raise HTTPException(status_code=503, detail=f"Unknown backend selected: {server_id}")
+        raise HTTPException(status_code=503, detail="No healthy backend available")
+    if not server_remote_metrics[server_id]["online"]:
+        raise HTTPException(status_code=503, detail=f"Backend {server_id} is offline")
 
     started = time.perf_counter()
     lb.record_start(server_id)
@@ -330,70 +355,54 @@ async def work(body: WorkRequest):
     server_active_requests[server_id] += 1
     total_requests += 1
     server_totals[server_id]["requests"] += 1
-
+    ok = False
+    result = None
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(
-                f"{BACKENDS[server_id]}/work",
-                json=body.model_dump(),
-            )
-
-        latency_ms = (time.perf_counter() - started) * 1000.0
-        ok = response.status_code < 400
-        event = {
-            "at": time.time(),
-            "latency_ms": latency_ms,
-            "ok": ok,
-            "server_id": server_id,
-        }
+        client = backend_client
+        if client is None:
+            raise HTTPException(status_code=503, detail="Gateway client not started")
+        response = await client.post(f"{BACKENDS[server_id]}/work", json=body.model_dump())
+        if response.status_code >= 400:
+            raise HTTPException(status_code=response.status_code, detail=response.text)
+        data = response.json()
+        ok = True
+        result = {**data, "server_id": server_id, "routing_algorithm": lb.algorithm,
+                  "total_latency_ms": round((time.perf_counter() - started) * 1000, 2)}
+        return result
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Invalid backend response") from exc
+    finally:
+        elapsed = time.perf_counter() - started
+        event = {"at": time.time(), "latency_ms": elapsed * 1000.0,
+                 "ok": ok, "server_id": server_id}
         request_events.append(event)
         server_events[server_id].append(event)
-
         if ok:
             successful_requests += 1
             server_totals[server_id]["successful"] += 1
-            data = response.json()
-            return {
-                **data,
-                "server_id": server_id,
-                "routing_algorithm": lb.algorithm,
-                "total_latency_ms": round(latency_ms, 2),
-            }
-
-        failed_requests += 1
-        server_totals[server_id]["failed"] += 1
-        raise HTTPException(status_code=response.status_code, detail=response.text)
-
-    except httpx.RequestError as exc:
-        failed_requests += 1
-        server_totals[server_id]["failed"] += 1
-        latency_ms = (time.perf_counter() - started) * 1000.0
-        event = {
-            "at": time.time(),
-            "latency_ms": latency_ms,
-            "ok": False,
-            "server_id": server_id,
-        }
-        request_events.append(event)
-        server_events[server_id].append(event)
-        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}") from exc
-    finally:
-        duration_sec = time.perf_counter() - started
-        lb.record_finish(server_id, duration_sec)
+        else:
+            failed_requests += 1
+            server_totals[server_id]["failed"] += 1
+        lb.record_finish(server_id, elapsed)
         active_requests = max(0, active_requests - 1)
         server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
 
 
 async def _fire_one(client: httpx.AsyncClient, payload_size: int, workload: str):
     try:
-        await client.post(
+        response = await client.post(
             f"{SELF_URL}/work",
             json={"payload_size": payload_size, "workload": workload},
             timeout=18.0,
         )
+        load_state["client_completed"] += 1
+        if response.status_code >= 400:
+            load_state["client_failed"] += 1
     except Exception:
-        # /work already records gateway-visible failures when possible.
-        pass
+        load_state["client_completed"] += 1
+        load_state["client_failed"] += 1
 
 
 def _resolve_experiment(body: ExperimentRequest) -> dict:
@@ -430,6 +439,8 @@ async def _load_runner(config: dict):
         "workload": config["workload"],
         "started_at": time.time(),
         "generated": 0,
+        "client_completed": 0,
+        "client_failed": 0,
     })
 
     interval = 1.0 / config["rps"]
@@ -498,11 +509,15 @@ async def stop_experiment():
 
 
 async def _reset_backend_counters():
-    async with httpx.AsyncClient(timeout=2.0) as client:
-        await asyncio.gather(
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        responses = await asyncio.gather(
             *(client.post(f"{url}/reset") for url in BACKENDS.values()),
             return_exceptions=True,
         )
+    failures = [str(r) if isinstance(r, Exception) else str(r.status_code)
+                for r in responses if isinstance(r, Exception) or r.status_code != 200]
+    if failures:
+        raise HTTPException(status_code=503, detail=f"Backend reset failure: {failures}")
 
 
 @app.post("/experiment/reset")
@@ -510,7 +525,18 @@ async def reset_experiment():
     global total_requests, successful_requests, failed_requests, active_requests
 
     await _cancel_load_task()
+    # Wait for the outgoing /work handlers to settle, never erase in-flight counters.
+    deadline = time.perf_counter() + 20.0
+    while active_requests > 0 and time.perf_counter() < deadline:
+        await asyncio.sleep(0.05)
+    if active_requests > 0:
+        raise HTTPException(status_code=409, detail="Requests still active; cannot safely reset")
     await _reset_backend_counters()
+    # Refresh remote snapshots immediately; never report stale pre-reset backend totals.
+    async with httpx.AsyncClient() as refresh_client:
+        await asyncio.gather(*(_poll_backend(sid, refresh_client) for sid in BACKENDS))
+    if not all(server_remote_metrics[sid]["online"] for sid in BACKENDS):
+        raise HTTPException(status_code=503, detail="Backend became unavailable during reset")
     request_events.clear()
     metric_history.clear()
     for events in server_events.values():
@@ -534,6 +560,8 @@ async def reset_experiment():
         "workload": "light",
         "started_at": None,
         "generated": 0,
+        "client_completed": 0,
+        "client_failed": 0,
     })
     return {"reset": True}
 

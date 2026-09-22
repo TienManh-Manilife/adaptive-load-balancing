@@ -1,0 +1,2 @@
+1. Đảm bảo 3 Backend Server, Python Gateway và máy ảo Ubuntu chạy Nginx, HAProxy đều đang hoạt động
+2. python utils/run_benchmark.py --architecture all  --output results/benchmark_all_no_ai.csv

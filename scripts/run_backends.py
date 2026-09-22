@@ -22,7 +22,7 @@ def start_backend(server_id: str, port: int):
             "uvicorn",
             "backend_servers.server:app",
             "--host",
-            "127.0.0.1",
+            os.getenv("BACKEND_BIND_HOST", "127.0.0.1"),
             "--port",
             str(port),
         ],

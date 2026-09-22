@@ -17,6 +17,7 @@ request_count = 0
 error_count = 0
 active_requests = 0
 total_processing_time = 0.0
+completed_count = 0
 
 process = psutil.Process(os.getpid())
 # Prime cpu_percent so later non-blocking reads are meaningful.
@@ -37,6 +38,19 @@ def health_check():
     }
 
 
+def _cpu_work(kind: str, payload_size: int) -> None:
+    if kind == "medium":
+        acc = 0.0
+        loops = 50_000 + min(payload_size, 10_000) * 10
+        for i in range(1, loops):
+            acc += math.sqrt(i)
+    elif kind == "heavy":
+        acc = 0
+        loops = 150_000 + min(payload_size, 10_000) * 20
+        for i in range(loops):
+            acc ^= math.factorial(i % 80) & 0xFFFF
+
+
 async def _run_workload(kind: str, payload_size: int) -> None:
     """Synthetic workloads with increasing processing cost.
 
@@ -50,22 +64,12 @@ async def _run_workload(kind: str, payload_size: int) -> None:
 
     if kind == "medium":
         await asyncio.sleep(0.10)
-        # Small CPU burst; do not allocate a large temporary list.
-        acc = 0.0
-        loops = 50_000 + min(payload_size, 10_000) * 10
-        for i in range(1, loops):
-            acc += math.sqrt(i)
-        _ = acc
+        await asyncio.to_thread(_cpu_work, kind, payload_size)
         return
 
     if kind == "heavy":
         await asyncio.sleep(0.20)
-        # Heavier CPU burst while keeping memory bounded.
-        acc = 0
-        loops = 150_000 + min(payload_size, 10_000) * 20
-        for i in range(loops):
-            acc ^= math.factorial(i % 80) & 0xFFFF
-        _ = acc
+        await asyncio.to_thread(_cpu_work, kind, payload_size)
         return
 
     raise ValueError(f"Unknown workload: {kind}")
@@ -73,7 +77,7 @@ async def _run_workload(kind: str, payload_size: int) -> None:
 
 @app.post("/work")
 async def do_work(body: WorkRequest):
-    global request_count, error_count, active_requests, total_processing_time
+    global request_count, error_count, active_requests, total_processing_time, completed_count
 
     request_count += 1
     active_requests += 1
@@ -83,6 +87,7 @@ async def do_work(body: WorkRequest):
         await _run_workload(body.workload, body.payload_size)
         duration = time.perf_counter() - started
         total_processing_time += duration
+        completed_count += 1
         return {
             "server_id": SERVER_ID,
             "workload": body.workload,
@@ -100,7 +105,7 @@ async def do_work(body: WorkRequest):
 @app.get("/metrics")
 def get_metrics():
     avg_processing_ms = (
-        total_processing_time / request_count * 1000.0 if request_count else 0.0
+        total_processing_time / completed_count * 1000.0 if completed_count else 0.0
     )
 
     memory_info = process.memory_info()
@@ -112,6 +117,7 @@ def get_metrics():
         "ram_mb": round(memory_info.rss / (1024 * 1024), 2),
         "active_requests": active_requests,
         "request_count": request_count,
+        "completed_count": completed_count,
         "error_count": error_count,
         "avg_processing_time_ms": round(avg_processing_ms, 2),
     }
@@ -119,8 +125,11 @@ def get_metrics():
 
 @app.post("/reset")
 def reset_metrics():
-    global request_count, error_count, active_requests, total_processing_time
+    global request_count, error_count, active_requests, total_processing_time, completed_count
+    if active_requests:
+        raise HTTPException(status_code=409, detail="Backend has active requests")
     request_count = 0
+    completed_count = 0
     error_count = 0
     active_requests = 0
     total_processing_time = 0.0
