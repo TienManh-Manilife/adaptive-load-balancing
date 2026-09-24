@@ -66,3 +66,33 @@ Mỗi backend cung cấp:
   "payload_size": 100
 }
 ```
+
+## Phân tích & Trực quan hóa Benchmark (`utils/parse_and_evaluate.py`)
+
+Công cụ phân tích và trực quan hóa kết quả benchmark với đầy đủ biểu đồ, đồ thị:
+
+### Chạy phân tích mặc định (tự động đọc `results/results_benchmark.csv`):
+
+```bash
+python utils/parse_and_evaluate.py
+```
+
+### Chạy phân tích với file tùy chỉnh:
+
+```bash
+python utils/parse_and_evaluate.py -i results/results_benchmark.csv -o results/evaluation
+```
+
+### Các tệp đầu ra được sinh tự động trong `results/evaluation/`:
+- **`benchmark_evaluation_report.html`**: Báo cáo trực quan hóa Dashboard tương tác đa tab, hỗ trợ chuyển đổi giao diện Sáng/Tối (Light/Dark mode), tích hợp đầy đủ biểu đồ đồ thị trực quan (Chart.js + SVG fallback ngoại tuyến):
+  - Phổ độ trễ P50, P95, P99 và Avg Latency.
+  - Tiến trình độ trễ theo thời gian (Timeline).
+  - So sánh Thông lượng thực tế (Throughput) vs Tải gửi (Offered RPS).
+  - Tỉ lệ phân chia lưu lượng máy chủ Backend (% Share Server A, B, C).
+  - Mức độ lệch tải hệ thống (Request Imbalance %).
+  - Sử dụng tài nguyên máy chủ (CPU% & RAM%).
+  - Tỉ lệ tuân thủ tiêu chuẩn cam kết dịch vụ (SLA Pass Rate).
+- **`benchmark_evaluation_report.md`**: Báo cáo học thuật định dạng Markdown chuẩn, sẵn sàng trích xuất bảng biểu số liệu vào báo cáo tuần của nhóm G17.
+- **`benchmark_summary.csv`**: Bảng dữ liệu thống kê tổng hợp rút gọn.
+- **`benchmark_evaluation.json`**: Dữ liệu JSON chi tiết phục vụ tích hợp hệ thống.
+

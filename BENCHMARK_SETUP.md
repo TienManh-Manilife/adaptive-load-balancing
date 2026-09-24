@@ -88,13 +88,28 @@ Mặc định ghi vào `results/results_benchmark.csv`. Nếu tệp mặc địn
 
 Đổi cổng khi cần: `--gateway-url`, `--nginx-url`, `--haproxy-url`, `--backend-a-url`, `--backend-b-url`, `--backend-c-url`.
 
-**Phân tích CSV:**
+**Phân tích CSV & Trực quan hóa Biểu đồ (Mới):**
+
+```powershell
+# Phân tích file mặc định results/results_benchmark.csv và sinh báo cáo HTML trực quan hóa kèm biểu đồ:
+python utils/parse_and_evaluate.py
+
+# Hoặc phân tích tệp CSV cụ thể:
+python utils/parse_and_evaluate.py -i results/results_benchmark.csv -o results/evaluation
+```
+
+Đầu ra:
+- `results/evaluation/benchmark_evaluation_report.html`: Báo cáo Dashboard trực quan hóa tương tác đa tab, chứa biểu đồ Chart.js so sánh P50/P95/P99, thông lượng, phân bổ server A/B/C, độ lệch tải imbalance %, CPU, RAM, SLA.
+- `results/evaluation/benchmark_evaluation_report.md`: Báo cáo Markdown chi tiết kèm bảng tổng kết số liệu để đưa vào báo cáo tuần của nhóm.
+- `results/evaluation/benchmark_summary.csv`: Tệp CSV tổng hợp rút gọn.
+- `results/evaluation/benchmark_evaluation.json`: Dữ liệu phân tích dạng JSON.
+
+Ngoài ra, công cụ phân tích số học ban đầu vẫn khả dụng:
 
 ```powershell
 python analysis/analyze.py results/basic_20260922.csv results/nginx_20260922.csv results/haproxy_20260922.csv --output-dir results/analysis_20260922
 ```
 
-Đầu ra: `summary.csv` và `report.html`. Không gộp percentile P95/P99 của từng cửa sổ thành percentile chính xác của toàn lần chạy; báo cáo ghi rõ chúng là trung bình theo cửa sổ.
 
 ## 4. Giải thích dữ liệu và hạn chế
 
