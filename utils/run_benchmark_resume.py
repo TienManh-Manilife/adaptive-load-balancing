@@ -326,12 +326,44 @@ class Runner:
                 if not samples:
                     raise RuntimeError("No backend metric samples")
                 rows, idx = [], 1
-                for ph in phases:
-                    start, end = ph["started_at"], ph["started_at"] + ph["duration"]
-                    for w in range(math.ceil(ph["duration"])):
-                        a, b = start + w, min(start + w + 1, end)
-                        rows.append(self.row(s, arch, variant, run_id, rep, seed, idx, ph, a, b, events, samples, finish["skipped"]))
+
+                # Build a contiguous measurement timeline.
+                #
+                # The load generator may introduce a tiny scheduling gap between two
+                # consecutive phases (especially in long ramp/wave scenarios).  The
+                # old code used started_at + configured duration for every phase, so
+                # requests completing inside such inter-phase gaps were not assigned
+                # to any CSV window and triggered "Lost request accounting".
+                #
+                # For every phase except the last one, use the next phase's actual
+                # started_at as the current phase's effective end. This makes adjacent
+                # measurement windows contiguous without overlapping them.
+                for phase_idx, ph in enumerate(phases):
+                    start = ph["started_at"]
+                    if phase_idx + 1 < len(phases):
+                        end = phases[phase_idx + 1]["started_at"]
+                    else:
+                        end = ph["started_at"] + ph["duration"]
+
+                    if end <= start:
+                        raise RuntimeError(
+                            f"Invalid phase timing: {ph.get('name')} end={end} <= start={start}"
+                        )
+
+                    actual_phase_duration = end - start
+                    for w in range(math.ceil(actual_phase_duration)):
+                        a = start + w
+                        b = min(a + 1, end)
+                        if b <= a:
+                            continue
+                        rows.append(
+                            self.row(
+                                s, arch, variant, run_id, rep, seed, idx,
+                                ph, a, b, events, samples, finish["skipped"]
+                            )
+                        )
                         idx += 1
+
                 last_end = phases[-1]["started_at"] + phases[-1]["duration"]
                 latest = max((e["completed_at"] for e in measured_requests), default=last_end)
                 for w in range(math.ceil(max(0, latest-last_end))):
@@ -341,7 +373,27 @@ class Runner:
                     idx += 1
                 accounted = sum(int(r["total_requests"]) for r in rows)
                 if accounted != len(measured_requests):
-                    raise RuntimeError(f"Lost request accounting: completed {accounted}/{len(measured_requests)}")
+                    # Give enough timing information to diagnose any genuinely
+                    # unaccounted request instead of failing with only two counts.
+                    first_start = phases[0]["started_at"]
+                    covered_last_end = max(
+                        last_end,
+                        max(
+                            (e["completed_at"] for e in measured_requests),
+                            default=last_end
+                        )
+                    )
+                    outside = [
+                        e for e in measured_requests
+                        if e.get("completed_at") is None
+                        or e["completed_at"] < first_start
+                        or e["completed_at"] >= covered_last_end + 1e-9
+                    ]
+                    raise RuntimeError(
+                        "Lost request accounting after contiguous-window repair: "
+                        f"completed {accounted}/{len(measured_requests)}; "
+                        f"outside_timeline={len(outside)}"
+                    )
                 if finish["skipped"]:
                     print(f"[WARN] {finish['skipped']} missed scheduling slots; actual load below target")
                 if any("invalid experiment window" in r["notes"] for r in rows):

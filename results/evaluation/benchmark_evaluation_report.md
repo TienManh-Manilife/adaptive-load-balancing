@@ -1,7 +1,7 @@
 # Báo cáo Đánh giá Hiệu năng Hệ thống Điều phối (Benchmark Evaluation Report)
 
 > **Dự án**: Nghiên cứu và xây dựng hệ thống điều phối tài nguyên Cloud tự thích nghi dựa trên AI cho dịch vụ Web phân tán (G17)
-> **Thời gian đánh giá**: `2026-09-24 13:41:58`  
+> **Thời gian đánh giá**: `2026-09-26 19:13:08`  
 > **Tệp dữ liệu đầu vào**: `results_benchmark.csv` (20 mẫu ghi nhận)  
 > **Các thuật toán/kiến trúc được so sánh**: `basic_round_robin`, `basic_random`, `basic_least_connections`, `basic_least_response_time`  
 
@@ -61,4 +61,4 @@ Dựa trên số liệu thực nghiệm benchmark thu được:
 4. **Động lực cho Mô-đun Tự Thích Nghi (AI Orchestrator)**: Các thuật toán tĩnh/truyền thống luôn có sự đánh đổi (trade-off) giữa độ lệch tải và độ trễ phản hồi. Đây là cơ sở khoa học để nhóm triển khai mô-đun AI điều phối động: tự động chuyển đổi trọng số hoặc phân bổ tài nguyên dựa trên trạng thái thời gian thực của các node.
 
 ---
-*Báo cáo được tự động tạo bởi `utils/parse_and_evaluate.py` vào lúc 2026-09-24 13:41:58.*
+*Báo cáo được tự động tạo bởi `utils/parse_and_evaluate.py` vào lúc 2026-09-26 19:13:08.*

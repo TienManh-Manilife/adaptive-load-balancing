@@ -1,7 +1,7 @@
 {
   "metadata": {
-    "evaluated_at": "2026-09-24 13:41:58",
-    "input_file": "D:\\các vđe cntt\\adaptive-orchestrator\\results\\results_benchmark.csv",
+    "evaluated_at": "2026-09-26 19:13:08",
+    "input_file": "D:\\Projects\\CVDHDCNTT\\results\\results_benchmark.csv",
     "total_windows": 20,
     "architecture_variants": [
       "basic_round_robin",

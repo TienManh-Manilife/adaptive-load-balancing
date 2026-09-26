@@ -1,6 +1,9 @@
-# Distributed Cloud Performance Lab
+# TẠM THỜI
 
-Kiến trúc local:
+## Cấu trúc thư mục
+
+
+## Kiến trúc local:
 
 - Gateway/Web/Load Generator: `http://127.0.0.1:8000`
 - Backend A: `http://127.0.0.1:8001`
