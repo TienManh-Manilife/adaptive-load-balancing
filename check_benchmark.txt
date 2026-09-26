@@ -4,3 +4,5 @@
 - Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
 
 <Chú ý tên file output>
+
+python utils/parse_and_evaluate_v2.py --input results/benchmark_all_no_ai.csv --output-dir results/evaluation_v2
