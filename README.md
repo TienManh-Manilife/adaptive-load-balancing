@@ -1,101 +1,69 @@
-# TẠM THỜI
+# NGHIÊN CỨU VÀ XÂY DỰNG HỆ THỐNG ĐIỀU PHỐI TÀI NGUYÊN CLOUD VÀ CÂN BẰNG TẢI TỰ THÍCH NGHI DỰA TRÊN AI CHO DỊCH VỤ WEB PHÂN TÁN
+
+## Thành viên
+
+```
+Nguyễn Tiến Mạnh
+Đào Văn Toàn
+Nguyễn Minh Tú
+```
+
+## Mục tiêu chủ đề:
+
+```
+Thiết kế một kiến trúc điều phối tài nguyên đám may và cân bằng tải cho server dựa trên AI. Cụ thể hóa trường hợp cho một dịch vụ web phân tán.
+```
 
 ## Cấu trúc thư mục
 
-
-## Kiến trúc local:
-
-- Gateway/Web/Load Generator: `http://127.0.0.1:8000`
-- Backend A: `http://127.0.0.1:8001`
-- Backend B: `http://127.0.0.1:8002`
-- Backend C: `http://127.0.0.1:8003`
-
-## Cài đặt
-
-```bash
-pip install -r requirements.txt
+```text
+CVDHDCNTT/
+├── README.md
+├── .gitignore
+├── requirements.txt
+├── check_benchmark.txt
+├── task.txt
+├── backend_servers/
+│   └── server.py                 # Dịch vụ backend
+├── gateway/
+│   ├── app.py                    # API gateway và dashboard
+│   ├── balancer.py               # Thuật toán cân bằng tải
+│   └── static/
+│       └── index.html            # Giao diện dashboard
+├── results/
+│   ├── benchmark_all_no_ai.csv   # Dữ liệu benchmark đầu vào
+│   └── evaluation_v2/            # Báo cáo phân tích V2
+│       ├── benchmark_summary.csv
+│       ├── benchmark_scenario_summary.csv
+│       ├── benchmark_run_summary.csv
+│       ├── benchmark_phase_summary.csv
+│       ├── benchmark_architecture_summary.csv
+│       ├── benchmark_evaluation.json
+│       ├── benchmark_evaluation_report.md
+│       └── benchmark_evaluation_report.html
+├── scripts/
+│   ├── run_backends.py           # Khởi chạy các backend
+│   ├── run_gateway.py            # Khởi chạy gateway
+│   └── run_local.py              # Khởi chạy môi trường local
+└── utils/
+    ├── load_generator.py         # Tạo tải HTTP cho benchmark
+    ├── parse_and_evaluate.py     # Phân tích và xuất báo cáo benchmark
+    ├── run_benchmark.py          # Chạy benchmark mới
+    ├── run_benchmark_resume.py   # Tiếp tục benchmark đã bắt đầu
+    └── scenarios.txt             # Cấu hình kịch bản benchmark
 ```
 
-## Chạy
+Thư mục `venv/` là môi trường Python cục bộ và thường không được đưa vào kho mã nguồn.
 
-Terminal 1:
+## Chạy chương trình
 
-```bash
-python scripts/run_backends.py
+Đảm bảo đã cài thư viện từ requirements.txt
+
+```
+Bước 1: Chạy 2 file run_backends.py và run_gateway.py
+Bước 2: Tùy mục tiêu mà chạy tiếp:
+    - Nếu muốn vào web dashboard thì chạy file run_local.py
+    - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
 ```
 
-Terminal 2:
-
-```bash
-python scripts/run_gateway.py
-```
-
-Mở `http://127.0.0.1:8000`.
-
-## Routing runtime
-
-Dashboard cho phép đổi trực tiếp giữa:
-
-- Round Robin
-- Random
-- Least Connections
-- Least Response Time
-
-Việc đổi policy có hiệu lực ngay, không cần restart Gateway.
-
-## Workload
-
-Hai chiều tải được tách độc lập:
-
-- `Low / Medium / High / Burst / Custom RPS`: số request mỗi giây do Load Generator tạo.
-- `Light / Medium / Heavy`: độ nặng xử lý của từng request ở backend.
-
-Nhờ vậy có thể benchmark, ví dụ, `15 RPS + Heavy` hoặc `40 RPS + Light`.
-
-## Backend contract
-
-Mỗi backend cung cấp:
-
-- `GET /health`
-- `POST /work`
-- `GET /metrics`
-- `POST /reset`
-
-`POST /work` nhận JSON:
-
-```json
-{
-  "workload": "light",
-  "payload_size": 100
-}
-```
-
-## Phân tích & Trực quan hóa Benchmark (`utils/parse_and_evaluate.py`)
-
-Công cụ phân tích và trực quan hóa kết quả benchmark với đầy đủ biểu đồ, đồ thị:
-
-### Chạy phân tích mặc định (tự động đọc `results/results_benchmark.csv`):
-
-```bash
-python utils/parse_and_evaluate.py
-```
-
-### Chạy phân tích với file tùy chỉnh:
-
-```bash
-python utils/parse_and_evaluate.py -i results/results_benchmark.csv -o results/evaluation
-```
-
-### Các tệp đầu ra được sinh tự động trong `results/evaluation/`:
-- **`benchmark_evaluation_report.html`**: Báo cáo trực quan hóa Dashboard tương tác đa tab, hỗ trợ chuyển đổi giao diện Sáng/Tối (Light/Dark mode), tích hợp đầy đủ biểu đồ đồ thị trực quan (Chart.js + SVG fallback ngoại tuyến):
-  - Phổ độ trễ P50, P95, P99 và Avg Latency.
-  - Tiến trình độ trễ theo thời gian (Timeline).
-  - So sánh Thông lượng thực tế (Throughput) vs Tải gửi (Offered RPS).
-  - Tỉ lệ phân chia lưu lượng máy chủ Backend (% Share Server A, B, C).
-  - Mức độ lệch tải hệ thống (Request Imbalance %).
-  - Sử dụng tài nguyên máy chủ (CPU% & RAM%).
-  - Tỉ lệ tuân thủ tiêu chuẩn cam kết dịch vụ (SLA Pass Rate).
-- **`benchmark_evaluation_report.md`**: Báo cáo học thuật định dạng Markdown chuẩn, sẵn sàng trích xuất bảng biểu số liệu vào báo cáo tuần của nhóm G17.
-- **`benchmark_summary.csv`**: Bảng dữ liệu thống kê tổng hợp rút gọn.
-- **`benchmark_evaluation.json`**: Dữ liệu JSON chi tiết phục vụ tích hợp hệ thống.
-
+###### Last update: 13/10/2026
