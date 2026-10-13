@@ -28,6 +28,7 @@ CVDHDCNTT/
 ├── gateway/
 │   ├── app.py                    # API gateway và dashboard
 │   ├── balancer.py               # Thuật toán cân bằng tải
+│   ├── policy.py                 # Chính sách thay đổi thuật toán
 │   └── static/
 │       └── index.html            # Giao diện dashboard
 ├── results/
@@ -48,6 +49,7 @@ CVDHDCNTT/
 └── utils/
     ├── load_generator.py         # Tạo tải HTTP cho benchmark
     ├── parse_and_evaluate.py     # Phân tích và xuất báo cáo benchmark
+    ├── prepare_training_data.py  # Lọc dữ liệu benchmark và tạo nhãn run-level
     ├── run_benchmark.py          # Chạy benchmark mới
     ├── run_benchmark_resume.py   # Tiếp tục benchmark đã bắt đầu
     └── scenarios.txt             # Cấu hình kịch bản benchmark
@@ -64,10 +66,18 @@ Bước 1: Chạy 2 file run_backends.py và run_gateway.py
 Bước 2: Tùy mục tiêu mà chạy tiếp:
     - Nếu muốn vào web dashboard thì chạy file run_local.py
     - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
-    Chạy từ đầu: python utils/run_benchmark.py --architecture all  --output results/benchmark_all_no_ai.csv
+    Chạy baseline + heuristic RR/LCS: python utils/run_benchmark.py --architecture basic --output results/basic_with_adaptive.csv
+    Chỉ chạy heuristic: python utils/run_benchmark.py --architecture basic --algorithms adaptive_rr_lcs --scenario steady_basic_light_30 --output results/adaptive_smoke.csv
+    Tạo dataset run-level từ CSV benchmark: python utils/prepare_training_data.py results/basic_with_adaptive.csv results/training_data.csv
     Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
     <Chú ý tên file output>
-    - Chạy bộ phân tích: python utils/parse_and_evaluate_v2.py --input results/benchmark_all_no_ai.csv --output-dir results/evaluation_v2
+    - Chạy bộ phân tích: python utils/parse_and_evaluate.py --input results/basic_with_adaptive.csv --output-dir results/evaluation_adaptive
 ```
 
 ###### Last update: 13/10/2026
+
+## Heuristic RR/LCS
+
+Policy tự động mặc định tắt để không ảnh hưởng baseline. Bật/tắt qua `POST /policy/auto` với JSON `{"enabled": true}` hoặc `false`; xem trạng thái qua `GET /policy/auto`. Policy dùng độ lệch số kết nối đang hoạt động, yêu cầu 3 mẫu liên tiếp và cooldown 10 giây. Lịch sử lý do nằm trong `GET /metrics-json` ở `policy_events`.
+
+Benchmark runner nhận `adaptive_rr_lcs` trong `--algorithms` và ghi kết quả dưới variant `basic_adaptive_rr_lcs`, cùng policy/action/thuật toán được dùng vào schema CSV hiện tại. Bộ tạo dữ liệu huấn luyện tổng hợp theo run, ưu tiên SLA compliance rồi error/P95/load/imbalance và chia train/test theo scenario family. Đây là nhãn chọn thuật toán theo scenario; chưa phải dữ liệu trạng thái tức thời để học controller.

@@ -1,4 +1,5 @@
 from .balancer import LoadBalancer
+from .policy import AdaptivePolicy
 import asyncio
 import os
 import statistics
@@ -32,6 +33,7 @@ BACKENDS = {
 
 # khoi tao bo dieu phoi load balancer
 lb = LoadBalancer(list(BACKENDS.keys()))
+policy = AdaptivePolicy()
 
 
 # Khoi tao Load Balancer boi Toan (dat dung sau BACKENDS)
@@ -48,6 +50,7 @@ server_events: Dict[str, Deque[dict]] = {
     server_id: deque(maxlen=MAX_EVENTS) for server_id in BACKENDS
 }
 metric_history: Deque[dict] = deque(maxlen=HISTORY_POINTS)
+policy_events: Deque[dict] = deque(maxlen=1000)
 
 active_requests = 0
 total_requests = 0
@@ -208,6 +211,8 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         },
         "load": dict(load_state),
         "routing": lb.snapshot(),
+        "policy": policy.snapshot(),
+        "policy_events": list(policy_events),
         "servers": {
             server_id: server_snapshot(server_id, now)
             for server_id in BACKENDS
@@ -222,7 +227,30 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
 # Routing integration point for Person 3
 # ---------------------------------------------------------------------------
 def select_backend() -> str:
+    if policy.enabled:
+        previous_samples = policy.decisions
+        policy.observe(lb.active_conns)
+        if policy.decisions != previous_samples:
+            policy_events.append({"at": time.time(), **dict(policy.last_decision)})
+        lb.set_algorithm(policy.current_algorithm)
     return lb.select(server_remote_metrics)
+
+
+class PolicyRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/policy/auto")
+def set_auto_policy(body: PolicyRequest):
+    policy.set_enabled(body.enabled)
+    if body.enabled:
+        policy.current_algorithm = lb.algorithm
+    return {"status": "success", **policy.snapshot(), **lb.snapshot()}
+
+
+@app.get("/policy/auto")
+def get_auto_policy():
+    return {**policy.snapshot(), **lb.snapshot()}
 
 @app.post("/algorithm/{name}")
 def set_algorithm(name: str):
@@ -234,7 +262,9 @@ def set_algorithm(name: str):
                 "valid": list(lb.VALID_ALGORITHMS),
             },
         )
-    return {"status": "success", **lb.snapshot()}
+    policy.set_enabled(False)
+    policy.current_algorithm = lb.algorithm
+    return {"status": "success", **lb.snapshot(), "policy": policy.snapshot()}
 
 
 @app.get("/algorithm")
@@ -255,8 +285,10 @@ def set_weights(weights: Dict[str, int]):
     Body JSON: {"A": 5, "B": 3, "C": 2}
     Weight = 0 loại backend khỏi phân phối.
     """
+    previous_weights = lb.get_weights()
     has_positive = lb.set_weights(weights)
     if not has_positive:
+        lb.set_weights(previous_weights)
         raise HTTPException(
             status_code=400,
             detail="Tất cả weight = 0. Cần ít nhất một backend có weight > 0.",
@@ -368,6 +400,8 @@ async def work(body: WorkRequest):
         raise HTTPException(status_code=503, detail="No healthy backend available")
     if not server_remote_metrics[server_id]["online"]:
         raise HTTPException(status_code=503, detail=f"Backend {server_id} is offline")
+    selected_algorithm = lb.algorithm
+    selected_policy_action = dict(policy.last_decision)
 
     started = time.perf_counter()
     lb.record_start(server_id)
@@ -386,7 +420,8 @@ async def work(body: WorkRequest):
             raise HTTPException(status_code=response.status_code, detail=response.text)
         data = response.json()
         ok = True
-        result = {**data, "server_id": server_id, "routing_algorithm": lb.algorithm,
+        result = {**data, "server_id": server_id, "routing_algorithm": selected_algorithm,
+                  "policy_action": selected_policy_action,
                   "total_latency_ms": round((time.perf_counter() - started) * 1000, 2)}
         return result
     except httpx.RequestError as exc:
@@ -396,7 +431,9 @@ async def work(body: WorkRequest):
     finally:
         elapsed = time.perf_counter() - started
         event = {"at": time.time(), "latency_ms": elapsed * 1000.0,
-                 "ok": ok, "server_id": server_id}
+                 "ok": ok, "server_id": server_id,
+                 "routing_algorithm": selected_algorithm,
+                 "policy_action": selected_policy_action}
         request_events.append(event)
         server_events[server_id].append(event)
         if ok:
@@ -559,6 +596,7 @@ async def reset_experiment():
         raise HTTPException(status_code=503, detail="Backend became unavailable during reset")
     request_events.clear()
     metric_history.clear()
+    policy_events.clear()
     for events in server_events.values():
         events.clear()
 
@@ -570,6 +608,8 @@ async def reset_experiment():
         server_active_requests[server_id] = 0
         server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
     lb.reset_stats()
+    policy.set_enabled(False)
+    policy.current_algorithm = "round_robin"
 
     load_state.update({
         "running": False,

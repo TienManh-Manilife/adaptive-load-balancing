@@ -26,7 +26,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIOS_PATH = ROOT / "utils" / "scenarios.txt"
 DEFAULT_OUTPUT_PATH = ROOT / "results" / "results_benchmark.csv"
-BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time"]
+BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "adaptive_rr_lcs"]
 CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_active_requests server_a_avg_processing_ms server_a_request_count server_a_error_count server_b_rps server_b_cpu_pct server_b_ram_pct server_b_active_requests server_b_avg_processing_ms server_b_request_count server_b_error_count server_c_rps server_c_cpu_pct server_c_ram_pct server_c_active_requests server_c_avg_processing_ms server_c_request_count server_c_error_count system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
 assert len(CSV_COLUMNS) == 57
 
@@ -196,9 +196,17 @@ class Runner:
             else:
                 raise RuntimeError("Gateway did not drain before benchmark")
             self.post_gateway("/experiment/reset")
-            actual = self.post_gateway("/algorithm/" + algo)
-            if actual.get("current_algorithm") != algo:
-                raise RuntimeError(f"Algorithm mismatch {algo}: {actual}")
+            if algo == "adaptive_rr_lcs":
+                actual = self.post_gateway("/algorithm/round_robin")
+                if actual.get("current_algorithm") != "round_robin":
+                    raise RuntimeError(f"Could not set adaptive starting algorithm: {actual}")
+                actual = self.post_gateway("/policy/auto", json={"enabled": True})
+                if not actual.get("enabled"):
+                    raise RuntimeError(f"Adaptive policy did not enable: {actual}")
+            else:
+                actual = self.post_gateway("/algorithm/" + algo)
+                if actual.get("current_algorithm") != algo:
+                    raise RuntimeError(f"Algorithm mismatch {algo}: {actual}")
             self.post_gateway(f"/benchmark/seed/{seed}")
         else:
             # Proxy benchmarks do not route control traffic through the Basic Gateway.
@@ -239,7 +247,23 @@ class Runner:
                    p99_latency_ms=percentile(lat, .99),
                    sla_p95_limit_ms=float(s.get("sla_p95_limit_ms", 300)),
                    sla_error_limit_pct=float(s.get("sla_error_limit_pct", 1)),
+                   controller_policy=("active_connections_spread_v1" if variant == "basic_adaptive_rr_lcs" else ""),
                    selected_action="", notes="")
+        if variant == "basic_adaptive_rr_lcs":
+            actions = []
+            algorithms = []
+            for event in done:
+                action = event.get("policy_action")
+                if isinstance(action, dict):
+                    label = action.get("action", "")
+                    if label and label not in actions:
+                        actions.append(label)
+                selected = event.get("routing_algorithm", "")
+                if selected and selected not in algorithms:
+                    algorithms.append(selected)
+            row["selected_action"] = ";".join(actions)
+            if algorithms:
+                row["notes"] = "algorithms=" + ",".join(algorithms)
         # Measured client-end-to-end latency cannot isolate proxy/gateway overhead.
         # Per-backend RPS is based on successfully identified completed responses.
         counts = []
@@ -282,7 +306,7 @@ class Runner:
 
     def execute(self, s, arch, algo, rep, seed, phase_list):
         self.prepare(arch, algo, seed)
-        variant = "basic_" + algo if arch == "basic" else arch
+        variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
         run_id = f"{self.batch_id}_{s['id']}_{variant}_run{rep:02d}"
         warmup = float(self.args.warmup if self.args.warmup is not None else s["warmup"])
         if not math.isfinite(warmup) or warmup < 0 or warmup > 3600:
@@ -573,7 +597,7 @@ def main():
             repeats = int(args.repeat if args.repeat is not None else scenario["repeat"])
             for rep in range(1, repeats + 1):
                 for algo in (algos if arch == "basic" else [None]):
-                    variant = "basic_" + algo if arch == "basic" else arch
+                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
                     planned.append((scenario["id"], arch, variant, rep))
 
         if args.resume:
@@ -589,7 +613,7 @@ def main():
             scenario_jobs = []
             for rep in range(1, repeats + 1):
                 for algo in (algos if arch == "basic" else [None]):
-                    variant = "basic_" + algo if arch == "basic" else arch
+                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
                     key = (scenario["id"], arch, variant, rep)
                     scenario_jobs.append((rep, algo, key))
 

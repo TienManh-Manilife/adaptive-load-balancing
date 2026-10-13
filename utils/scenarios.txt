@@ -9,7 +9,7 @@
 # 1. basic
 #    - Baseline thuần của nhóm.
 #    - Khi chạy architecture=basic, Benchmark Runner tự chạy lần lượt:
-#      round_robin, random, least_connections, least_response_time.
+#      round_robin, random, least_connections, least_response_time, adaptive_rr_lcs.
 #    - Scenario KHÔNG cần khai báo algorithm.
 #
 # 2. ai
@@ -23,7 +23,7 @@
 #    - Kiến trúc sử dụng HAProxy làm load balancer.
 #
 # QUY ƯỚC QUAN TRỌNG:
-# - Với Basic, Runner tự mở rộng thành 4 lần chạy ứng với 4 thuật toán.
+# - Với Basic, Runner chạy 4 baseline cố định và 1 heuristic RR/LCS.
 # - Với AI/Nginx/HAProxy, cách routing được cấu hình bên trong
 #   implementation của từng kiến trúc, không ghi trong scenario.
 # - Output benchmark phải ghi lại architecture thực tế.
@@ -32,7 +32,8 @@
 #       basic_random
 #       basic_least_connections
 #       basic_least_response_time
-#   để Analyzer phân biệt 4 baseline.
+      basic_adaptive_rr_lcs
+#   để Analyzer phân biệt 4 baseline + 1 heuristic adaptive.
 # =========================================================
 
 

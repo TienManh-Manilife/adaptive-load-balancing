@@ -35,6 +35,7 @@ async def run(config: dict, events_path: Path):
     async def fire(client, phase, index):
         sent_at = time.time()
         ok, server_id, code, problem = False, "", 0, ""
+        routing_algorithm, policy_action = "", None
         try:
             response = await client.post(gateway + "/work", json={
                 "payload_size": config["payload_size"], "workload": config["workload"]
@@ -44,6 +45,8 @@ async def run(config: dict, events_path: Path):
             if ok:
                 data = response.json()
                 server_id = data.get("server_id", "")
+                routing_algorithm = data.get("routing_algorithm", "")
+                policy_action = data.get("policy_action")
             else:
                 problem = response.text[:160]
         except Exception as exc:
@@ -54,6 +57,8 @@ async def run(config: dict, events_path: Path):
                          "request_index": index, "sent_at": sent_at,
                          "completed_at": completed_at, "latency_ms": (completed_at - sent_at) * 1000,
                          "ok": ok, "status_code": code, "server_id": server_id,
+                         "routing_algorithm": routing_algorithm if ok else "",
+                         "policy_action": policy_action if ok else None,
                          "error": problem})
 
     # A fixed pool prevents unbounded memory when the Gateway/Backends stall.
