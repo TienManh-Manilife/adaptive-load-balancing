@@ -64,6 +64,10 @@ Bước 1: Chạy 2 file run_backends.py và run_gateway.py
 Bước 2: Tùy mục tiêu mà chạy tiếp:
     - Nếu muốn vào web dashboard thì chạy file run_local.py
     - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
+    Chạy từ đầu: python utils/run_benchmark.py --architecture all  --output results/benchmark_all_no_ai.csv
+    Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
+    <Chú ý tên file output>
+    - Chạy bộ phân tích: python utils/parse_and_evaluate_v2.py --input results/benchmark_all_no_ai.csv --output-dir results/evaluation_v2
 ```
 
 ###### Last update: 13/10/2026
