@@ -1,0 +1,458 @@
+"""
+scoring.py — Chuẩn hóa metric, tính điểm tổng hợp và xếp hạng kiến trúc.
+===========================================================================
+Tuần 5 – Nhóm G17, Các vấn đề hiện đại CNTT, UET.
+
+Quy ước
+-------
+- Điểm chuẩn hóa: 0 = kém nhất, 100 = tốt nhất.
+- Mỗi metric có "chiều" rõ ràng:
+    + "lower_is_better"  (latency, error rate, CPU, RAM, imbalance)
+    + "higher_is_better" (throughput, SLA compliance rate)
+- Trọng số mặc định dựa trên ưu tiên SLA > Hiệu năng > Cân bằng tải > Tài nguyên.
+- Rerank chỉ so sánh các kết quả cùng điều kiện benchmark
+  (scenario_family, workload, target_rps).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Định nghĩa metric: tên, chiều, khoảng tham chiếu, giải thích
+# ---------------------------------------------------------------------------
+
+# Mỗi entry:  (tên metric, chiều, min_ref, max_ref, giải thích)
+#
+# min_ref, max_ref: khoảng tham chiếu dùng cho linear scaling.
+#   - Với "lower_is_better": giá trị <= min_ref -> 100, >= max_ref -> 0.
+#   - Với "higher_is_better": giá trị >= max_ref -> 100, <= min_ref -> 0.
+#
+# Lý do chọn khoảng:
+#   - Latency: SLA thường yêu cầu P95 < 300ms (đã có sla_p95_limit_ms),
+#     nên avg_latency 0-500ms là phạm vi thực tế cho hệ thống web phân tán.
+#   - P95, P99: khoảng rộng hơn vì percentile cao luôn lớn hơn avg.
+#   - Error rate: 0% là lý tưởng, > 5% là nghiêm trọng (SLA thường < 1%).
+#   - Throughput ratio: tỷ lệ throughput/target. 100% là đạt tải mong muốn.
+#   - CPU/RAM: 0% rảnh hoàn toàn, 100% bão hòa.
+#   - Imbalance: 0% cân bằng hoàn hảo, 100% lệch hoàn toàn.
+#   - SLA compliance: 0-100%, cao hơn là tốt.
+
+METRIC_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "avg_latency_ms",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 500.0,
+        "explanation": (
+            "Độ trễ trung bình end-to-end. Thấp hơn => trải nghiệm người dùng tốt hơn. "
+            "Khoảng 0-500ms bao phủ từ light workload (~30ms) đến heavy overload (~500ms+)."
+        ),
+    },
+    {
+        "name": "mean_window_p95_ms",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 1000.0,
+        "explanation": (
+            "Trung bình P95 latency các cửa sổ đo. Phản ánh tail latency. "
+            "SLA thường giới hạn P95 < 300ms; khoảng 0-1000ms cho phép đánh giá "
+            "cả trường hợp quá tải."
+        ),
+    },
+    {
+        "name": "mean_window_p99_ms",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 2000.0,
+        "explanation": (
+            "Trung bình P99 latency. Tail latency nặng hơn P95. "
+            "Khoảng rộng hơn (0-2000ms) vì P99 thường gấp 2-3x P95."
+        ),
+    },
+    {
+        "name": "error_rate_pct",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 5.0,
+        "explanation": (
+            "Tỷ lệ lỗi (%). SLA thường yêu cầu < 1%. "
+            ">5% coi như dịch vụ không khả dụng."
+        ),
+    },
+    {
+        "name": "throughput_ratio",
+        "direction": "higher_is_better",
+        "min_ref": 0.0,
+        "max_ref": 1.0,
+        "explanation": (
+            "Tỷ lệ throughput thực / target RPS. Giá trị 1.0 (100%) nghĩa là "
+            "hệ thống phục vụ đủ tải yêu cầu. Metric dẫn xuất, tính từ "
+            "throughput_rps / target_rps trong dữ liệu benchmark."
+        ),
+    },
+    {
+        "name": "cpu_pct",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 100.0,
+        "explanation": (
+            "CPU trung bình hệ thống (%). Thấp hơn => còn headroom cho burst. "
+            "Khoảng tự nhiên 0-100%."
+        ),
+    },
+    {
+        "name": "ram_pct",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 100.0,
+        "explanation": (
+            "RAM trung bình hệ thống (%). Tương tự CPU, thấp hơn là tốt hơn."
+        ),
+    },
+    {
+        "name": "overall_request_imbalance_pct",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 100.0,
+        "explanation": (
+            "Độ lệch phân phối request giữa các backend (%). "
+            "0% = cân bằng hoàn hảo, 100% = toàn bộ tải dồn vào 1 server."
+        ),
+    },
+    {
+        "name": "sla_compliance_rate_pct",
+        "direction": "higher_is_better",
+        "min_ref": 0.0,
+        "max_ref": 100.0,
+        "explanation": (
+            "Tỷ lệ cửa sổ đo đạt SLA (%). Trực tiếp đo khả năng tuân thủ cam kết "
+            "dịch vụ. 100% = toàn bộ cửa sổ pass SLA."
+        ),
+    },
+]
+
+# Tra cứu nhanh theo tên metric
+_METRIC_MAP: Dict[str, Dict[str, Any]] = {m["name"]: m for m in METRIC_DEFINITIONS}
+
+
+# ---------------------------------------------------------------------------
+# Trọng số mặc định
+# ---------------------------------------------------------------------------
+# Phân bổ dựa trên bốn nhóm ưu tiên:
+#
+# 1. SLA & Reliability (35%): error_rate (15%) + sla_compliance (20%)
+#    → SLA violation ảnh hưởng trực tiếp đến hợp đồng dịch vụ.
+#
+# 2. Hiệu năng / Latency (30%): avg_latency (12%) + p95 (10%) + p99 (8%)
+#    → Trải nghiệm người dùng cuối, tail latency quan trọng cho percentile SLA.
+#
+# 3. Throughput & Cân bằng tải (20%): throughput_ratio (12%) + imbalance (8%)
+#    → Khả năng phục vụ đủ tải và phân phối đều giữa các backend.
+#
+# 4. Tài nguyên (15%): cpu (8%) + ram (7%)
+#    → Headroom cho scale-up, không phải yếu tố chính trong SLA nhưng ảnh hưởng
+#      chi phí vận hành.
+#
+# Tổng = 100%. Trọng số có thể thay đổi qua tham số, không hard-code.
+
+DEFAULT_WEIGHTS: Dict[str, float] = {
+    "avg_latency_ms": 0.12,
+    "mean_window_p95_ms": 0.10,
+    "mean_window_p99_ms": 0.08,
+    "error_rate_pct": 0.15,
+    "throughput_ratio": 0.12,
+    "cpu_pct": 0.08,
+    "ram_pct": 0.07,
+    "overall_request_imbalance_pct": 0.08,
+    "sla_compliance_rate_pct": 0.20,
+}
+
+
+# ---------------------------------------------------------------------------
+# Hàm chuẩn hóa từng metric
+# ---------------------------------------------------------------------------
+
+def normalize_metric(value: Optional[float], metric_name: str,
+                     min_ref: Optional[float] = None,
+                     max_ref: Optional[float] = None) -> Optional[float]:
+    """Chuyển giá trị metric về thang 0–100.
+
+    Parameters
+    ----------
+    value : float | None
+        Giá trị gốc. None / NaN / Inf trả về None (không đánh giá được).
+    metric_name : str
+        Tên metric trong METRIC_DEFINITIONS.
+    min_ref, max_ref : float | None
+        Ghi đè khoảng tham chiếu nếu cần. Mặc định lấy từ METRIC_DEFINITIONS.
+
+    Returns
+    -------
+    float trong [0, 100] hoặc None nếu không tính được.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+
+    defn = _METRIC_MAP.get(metric_name)
+    if defn is None:
+        raise ValueError(f"Metric '{metric_name}' không có trong METRIC_DEFINITIONS.")
+
+    lo = min_ref if min_ref is not None else defn["min_ref"]
+    hi = max_ref if max_ref is not None else defn["max_ref"]
+
+    if hi == lo:
+        # Khoảng suy biến: nếu value == lo, coi là tốt nhất.
+        return 100.0 if value == lo else 0.0
+
+    # Clamp về [lo, hi] rồi scale tuyến tính.
+    clamped = max(lo, min(hi, float(value)))
+    ratio = (clamped - lo) / (hi - lo)  # 0..1
+
+    if defn["direction"] == "lower_is_better":
+        # ratio = 0 (= lo, tốt nhất) -> 100; ratio = 1 (= hi, tệ nhất) -> 0
+        score = (1.0 - ratio) * 100.0
+    else:
+        # ratio = 1 (= hi, tốt nhất) -> 100; ratio = 0 (= lo, tệ nhất) -> 0
+        score = ratio * 100.0
+
+    return round(score, 2)
+
+
+def normalize_all(metrics: Dict[str, Optional[float]],
+                  overrides: Optional[Dict[str, Dict[str, float]]] = None,
+                  ) -> Dict[str, Optional[float]]:
+    """Chuẩn hóa tất cả metric được định nghĩa.
+
+    Parameters
+    ----------
+    metrics : dict
+        Mapping tên metric -> giá trị gốc. Metric thiếu được bỏ qua (trả None).
+        Ngoài các metric trong METRIC_DEFINITIONS, hàm tự tính ``throughput_ratio``
+        từ ``throughput_rps`` và ``target_rps`` nếu có.
+    overrides : dict | None
+        ``{metric_name: {"min_ref": ..., "max_ref": ...}}`` để ghi đè khoảng tham chiếu.
+
+    Returns
+    -------
+    dict  {metric_name: score 0–100 | None}
+    """
+    overrides = overrides or {}
+    working = dict(metrics)
+
+    # Tính throughput_ratio nếu chưa có
+    if "throughput_ratio" not in working:
+        tp = working.get("throughput_rps")
+        target = working.get("target_rps")
+        if tp is not None and target is not None and target > 0:
+            working["throughput_ratio"] = tp / target
+        else:
+            working["throughput_ratio"] = None
+
+    result: Dict[str, Optional[float]] = {}
+    for defn in METRIC_DEFINITIONS:
+        name = defn["name"]
+        raw = working.get(name)
+        ov = overrides.get(name, {})
+        result[name] = normalize_metric(
+            raw, name,
+            min_ref=ov.get("min_ref"),
+            max_ref=ov.get("max_ref"),
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Điểm tổng hợp có trọng số
+# ---------------------------------------------------------------------------
+
+def composite_score(normalized: Dict[str, Optional[float]],
+                    weights: Optional[Dict[str, float]] = None,
+                    ) -> Optional[float]:
+    """Tính điểm tổng hợp từ các metric đã chuẩn hóa.
+
+    Parameters
+    ----------
+    normalized : dict
+        Output từ ``normalize_all()`` hoặc dict {metric_name: score 0-100}.
+    weights : dict | None
+        Trọng số cho mỗi metric. Mặc định dùng DEFAULT_WEIGHTS.
+        Trọng số được tự động chuẩn hóa tổng = 1. Trọng số âm bị loại bỏ.
+
+    Returns
+    -------
+    float trong [0, 100] hoặc None nếu không có metric nào tính được.
+
+    Raises
+    ------
+    ValueError
+        Nếu tổng trọng số hợp lệ = 0.
+    """
+    weights = weights if weights is not None else DEFAULT_WEIGHTS
+
+    # Lọc trọng số hợp lệ (>= 0) và metric có score
+    pairs: List[Tuple[float, float]] = []
+    for metric_name, w in weights.items():
+        if w < 0:
+            continue  # Bỏ qua trọng số âm
+        score = normalized.get(metric_name)
+        if score is not None:
+            pairs.append((score, w))
+
+    if not pairs:
+        return None
+
+    total_w = sum(w for _, w in pairs)
+    if total_w == 0:
+        raise ValueError(
+            "Tổng trọng số hợp lệ = 0. Cần ít nhất một trọng số > 0 "
+            "ứng với metric có giá trị."
+        )
+
+    weighted_sum = sum(s * w for s, w in pairs)
+    result = weighted_sum / total_w
+    return round(max(0.0, min(100.0, result)), 2)
+
+
+# ---------------------------------------------------------------------------
+# Rerank
+# ---------------------------------------------------------------------------
+
+def _comparison_key(entry: Dict[str, Any]) -> Tuple:
+    """Khóa nhóm để chỉ so sánh kết quả cùng điều kiện benchmark."""
+    return (
+        entry.get("scenario_family", ""),
+        entry.get("workload", ""),
+        # target_rps làm tròn 1 chữ số để tránh sai lệch floating point nhỏ
+        round(float(entry.get("target_rps") or entry.get("target_rps_mean") or 0), 1),
+    )
+
+
+def rerank(entries: Sequence[Dict[str, Any]],
+           weights: Optional[Dict[str, float]] = None,
+           metric_overrides: Optional[Dict[str, Dict[str, float]]] = None,
+           ) -> List[Dict[str, Any]]:
+    """Xếp hạng lại các kiến trúc/biến thể dựa trên composite score.
+
+    Parameters
+    ----------
+    entries : list[dict]
+        Danh sách kết quả benchmark đã aggregate (run_summary hoặc scenario_summary).
+        Mỗi entry chứa các metric key tương ứng METRIC_DEFINITIONS.
+        Nếu metric có hậu tố ``_mean`` (từ scenario summary), hàm tự xử lý.
+    weights : dict | None
+        Trọng số tùy chỉnh. Mặc định dùng DEFAULT_WEIGHTS.
+    metric_overrides : dict | None
+        Ghi đè khoảng tham chiếu.
+
+    Returns
+    -------
+    list[dict]
+        Bản sao entries, mỗi entry được thêm:
+        - ``"normalized_scores"``: dict metric -> score 0-100
+        - ``"composite_score"``: float 0-100 | None
+        - ``"rank"``: int (1 = tốt nhất) trong cùng comparison group
+        - ``"comparison_group"``: str mô tả nhóm so sánh
+        Sắp xếp theo comparison_group rồi rank.
+
+    Notes
+    -----
+    CHỈ xếp hạng trong cùng nhóm (scenario_family, workload, target_rps).
+    Không trộn các điều kiện khác nhau.
+    """
+    # Xây dựng dict metric cho mỗi entry, xử lý cả key gốc và key _mean
+    enriched: List[Dict[str, Any]] = []
+    for entry in entries:
+        metrics: Dict[str, Optional[float]] = {}
+        for defn in METRIC_DEFINITIONS:
+            name = defn["name"]
+            # Ưu tiên key gốc, fallback sang key _mean (từ scenario summary)
+            val = entry.get(name)
+            if val is None:
+                val = entry.get(name + "_mean")
+            if val is not None:
+                try:
+                    metrics[name] = float(val)
+                except (TypeError, ValueError):
+                    metrics[name] = None
+            else:
+                metrics[name] = None
+
+        # throughput_ratio: tính từ throughput_rps / target_rps
+        if "throughput_ratio" not in metrics or metrics.get("throughput_ratio") is None:
+            tp = entry.get("throughput_rps") or entry.get("throughput_rps_mean")
+            target = entry.get("target_rps") or entry.get("target_rps_mean")
+            if tp is not None and target is not None:
+                try:
+                    tp_f, tgt_f = float(tp), float(target)
+                    metrics["throughput_ratio"] = tp_f / tgt_f if tgt_f > 0 else None
+                except (TypeError, ValueError):
+                    metrics["throughput_ratio"] = None
+
+        norm = normalize_all(metrics, overrides=metric_overrides)
+        try:
+            score = composite_score(norm, weights=weights)
+        except ValueError:
+            score = None
+
+        result = dict(entry)
+        result["normalized_scores"] = norm
+        result["composite_score"] = score
+        result["comparison_group"] = "|".join(str(x) for x in _comparison_key(entry))
+        enriched.append(result)
+
+    # Xếp hạng trong từng nhóm
+    from collections import defaultdict
+    groups: Dict[Tuple, List[Dict[str, Any]]] = defaultdict(list)
+    for item in enriched:
+        groups[_comparison_key(item)].append(item)
+
+    for group_entries in groups.values():
+        # Sắp xếp giảm dần theo composite_score (cao = tốt)
+        group_entries.sort(
+            key=lambda x: (x["composite_score"] is not None, x["composite_score"] or 0),
+            reverse=True,
+        )
+        for rank, item in enumerate(group_entries, start=1):
+            item["rank"] = rank
+
+    # Sắp xếp output: theo group rồi rank
+    enriched.sort(key=lambda x: (x["comparison_group"], x["rank"]))
+    return enriched
+
+
+# ---------------------------------------------------------------------------
+# Tiện ích cho console / debug
+# ---------------------------------------------------------------------------
+
+def print_metric_definitions() -> None:
+    """In bảng định nghĩa metric ra stdout."""
+    print(f"{'Metric':<35} {'Chiều':<20} {'Min ref':>8} {'Max ref':>8}")
+    print("-" * 75)
+    for m in METRIC_DEFINITIONS:
+        print(f"{m['name']:<35} {m['direction']:<20} {m['min_ref']:>8.1f} {m['max_ref']:>8.1f}")
+        print(f"  → {m['explanation']}")
+    print()
+
+
+def print_default_weights() -> None:
+    """In bảng trọng số mặc định ra stdout."""
+    print(f"{'Metric':<35} {'Weight':>8} {'Group'}")
+    print("-" * 60)
+    groups = {
+        "SLA & Reliability": ["error_rate_pct", "sla_compliance_rate_pct"],
+        "Hiệu năng / Latency": ["avg_latency_ms", "mean_window_p95_ms", "mean_window_p99_ms"],
+        "Throughput & Cân bằng tải": ["throughput_ratio", "overall_request_imbalance_pct"],
+        "Tài nguyên": ["cpu_pct", "ram_pct"],
+    }
+    for group_name, metrics in groups.items():
+        for m in metrics:
+            w = DEFAULT_WEIGHTS.get(m, 0)
+            print(f"  {m:<33} {w:>8.2f}   {group_name}")
+    print(f"\n  Tổng: {sum(DEFAULT_WEIGHTS.values()):.2f}")

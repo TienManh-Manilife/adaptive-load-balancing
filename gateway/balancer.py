@@ -8,6 +8,7 @@ class LoadBalancer:
         "random",
         "least_connections",
         "least_response_time",
+        "weighted_round_robin",
     )
 
     def __init__(self, backends: List[str]):
@@ -21,6 +22,12 @@ class LoadBalancer:
         # None means that backend has not completed a request yet.
         self.response_times: Dict[str, Optional[float]] = {b: None for b in backends}
 
+        # --- Weighted Round Robin (Smooth WRR, Nginx-style) ---
+        # Trọng số cấu hình: mặc định mỗi backend weight = 1 (cân bằng).
+        self._wrr_weights: Dict[str, int] = {b: 1 for b in backends}
+        # Current weight tích lũy cho thuật toán Smooth WRR.
+        self._wrr_current: Dict[str, int] = {b: 0 for b in backends}
+
     @staticmethod
     def _normalize_algorithm(algo: str) -> str:
         return algo.strip().lower().replace("-", "_").replace(" ", "_")
@@ -31,6 +38,33 @@ class LoadBalancer:
             self.algorithm = normalized
             return True
         return False
+
+    # --- WRR weight management ---
+
+    def set_weights(self, weights: Dict[str, int]) -> bool:
+        """Cập nhật trọng số cho Weighted Round Robin.
+
+        Parameters
+        ----------
+        weights : dict
+            Mapping backend_id -> weight (int >= 0).
+            Weight = 0 loại backend khỏi phân phối WRR.
+            Chỉ backend đã đăng ký mới được cập nhật.
+
+        Returns
+        -------
+        bool  True nếu có ít nhất một weight > 0, False nếu tất cả = 0.
+        """
+        for backend, w in weights.items():
+            if backend in self._wrr_weights:
+                self._wrr_weights[backend] = max(0, int(w))
+        # Reset current weights khi config thay đổi
+        self._wrr_current = {b: 0 for b in self.backends}
+        return any(v > 0 for v in self._wrr_weights.values())
+
+    def get_weights(self) -> Dict[str, int]:
+        """Trả về trọng số WRR hiện tại."""
+        return dict(self._wrr_weights)
 
     def _available(self, server_remote_metrics: Optional[Dict[str, Any]]) -> List[str]:
         if not server_remote_metrics:
@@ -44,6 +78,36 @@ class LoadBalancer:
         # During startup the health sampler may not have run yet. Fall back to
         # all configured backends so the Gateway can still attempt requests.
         return alive
+
+    def _smooth_wrr(self, available: List[str]) -> str:
+        """Smooth Weighted Round Robin (thuật toán Nginx).
+
+        Mỗi lần chọn:
+        1. current_weight[i] += effective_weight[i]   (chỉ cho backend available & weight > 0)
+        2. Chọn backend có current_weight lớn nhất.
+        3. current_weight[chosen] -= tổng effective_weight.
+
+        Kết quả: phân phối mượt mà theo tỷ lệ weight, không bursty.
+        """
+        # Effective weights: chỉ tính backend vừa available vừa weight > 0
+        candidates = [b for b in available if self._wrr_weights.get(b, 0) > 0]
+        if not candidates:
+            # Fallback: tất cả weight = 0 hoặc không ai available → round robin thường
+            return self._round_robin_from(available)
+
+        total_weight = sum(self._wrr_weights[b] for b in candidates)
+
+        # Bước 1: tăng current_weight
+        for b in candidates:
+            self._wrr_current[b] = self._wrr_current.get(b, 0) + self._wrr_weights[b]
+
+        # Bước 2: chọn backend có current_weight lớn nhất
+        chosen = max(candidates, key=lambda b: self._wrr_current[b])
+
+        # Bước 3: giảm current_weight của chosen
+        self._wrr_current[chosen] -= total_weight
+
+        return chosen
 
     def _round_robin_from(self, available: List[str]) -> str:
         # Keep round robin deterministic even when some servers are offline.
@@ -86,6 +150,9 @@ class LoadBalancer:
                 ),
             )
 
+        if self.algorithm == "weighted_round_robin":
+            return self._smooth_wrr(available)
+
         return self._round_robin_from(available)
 
     def record_start(self, backend: str) -> None:
@@ -106,6 +173,7 @@ class LoadBalancer:
         self.rr_index = 0
         self.active_conns = {b: 0 for b in self.backends}
         self.response_times = {b: None for b in self.backends}
+        self._wrr_current = {b: 0 for b in self.backends}
 
     def snapshot(self) -> dict:
         return {
@@ -116,4 +184,5 @@ class LoadBalancer:
                 b: (round(v * 1000.0, 2) if v is not None else None)
                 for b, v in self.response_times.items()
             },
+            "wrr_weights": dict(self._wrr_weights),
         }

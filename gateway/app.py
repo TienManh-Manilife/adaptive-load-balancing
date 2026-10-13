@@ -248,6 +248,26 @@ def set_benchmark_seed(seed: int):
     return {"seed": seed, "ok": True}
 
 
+@app.post("/weights")
+def set_weights(weights: Dict[str, int]):
+    """Cập nhật trọng số Weighted Round Robin.
+
+    Body JSON: {"A": 5, "B": 3, "C": 2}
+    Weight = 0 loại backend khỏi phân phối.
+    """
+    has_positive = lb.set_weights(weights)
+    if not has_positive:
+        raise HTTPException(
+            status_code=400,
+            detail="Tất cả weight = 0. Cần ít nhất một backend có weight > 0.",
+        )
+    return {"status": "success", "weights": lb.get_weights(), **lb.snapshot()}
+
+
+@app.get("/weights")
+def get_weights():
+    return {"weights": lb.get_weights(), **lb.snapshot()}
+
 
 async def _poll_backend(server_id: str, client: httpx.AsyncClient):
     base_url = BACKENDS[server_id]
