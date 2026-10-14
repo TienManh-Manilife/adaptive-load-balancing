@@ -32,8 +32,8 @@
 #       basic_random
 #       basic_least_connections
 #       basic_least_response_time
-      basic_adaptive_rr_lcs
-#   để Analyzer phân biệt 4 baseline + 1 heuristic adaptive.
+#       basic_adaptive_rr_lcs
+#   để Analyzer phân biệt các baseline và heuristic adaptive.
 # =========================================================
 
 
