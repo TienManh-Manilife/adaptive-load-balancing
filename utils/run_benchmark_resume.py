@@ -120,6 +120,7 @@ class Runner:
             sid: getattr(args, f"backend_{sid.lower()}_url").rstrip("/") for sid in "ABC"
         }
         self.client = httpx.Client(timeout=httpx.Timeout(5.0), trust_env=False)
+        self._initial_gateway_state = None
         self.batch_id = "bench_" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S") + "_" + uuid.uuid4().hex[:8]
         self.out = args.output
         self.out.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +177,15 @@ class Runner:
                 raise RuntimeError(f"Backend {sid} identity mismatch at {base}")
         self.backend_snapshot()
         if arch == "basic":
+            if self._initial_gateway_state is None:
+                algorithm_response = self.client.get(self.urls["basic"] + "/algorithm")
+                algorithm_response.raise_for_status()
+                policy_response = self.client.get(self.urls["basic"] + "/policy/auto")
+                policy_response.raise_for_status()
+                self._initial_gateway_state = {
+                    "algorithm": algorithm_response.json().get("current_algorithm"),
+                    "policy_enabled": policy_response.json().get("enabled"),
+                }
             snapshot = self.gateway_snapshot()
             if snapshot.get("load", {}).get("running"):
                 raise RuntimeError("Gateway web load generator is running: stop it before benchmarking")
@@ -528,7 +538,20 @@ class Runner:
         return complete
 
     def close(self):
-        self.client.close()
+        try:
+            state = self._initial_gateway_state
+            if state and state.get("algorithm"):
+                try:
+                    self.post_gateway("/algorithm/" + state["algorithm"])
+                except Exception as exc:
+                    print(f"[WARN] Could not restore gateway algorithm: {exc}")
+                if state.get("policy_enabled") is not None:
+                    try:
+                        self.post_gateway("/policy/auto", json={"enabled": bool(state["policy_enabled"])})
+                    except Exception as exc:
+                        print(f"[WARN] Could not restore gateway auto policy: {exc}")
+        finally:
+            self.client.close()
 
 
 def main():

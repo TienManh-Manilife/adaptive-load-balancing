@@ -1,0 +1,11 @@
+﻿architecture,architecture_variant,variant_label,scenario_coverage,scenario_coverage_pct,total_observed_runs,data_status,macro_throughput_rps_mean,macro_load_achievement_pct_mean,macro_error_rate_pct_mean,macro_avg_latency_ms_mean,macro_mean_window_p95_ms_mean,macro_mean_window_p99_ms_mean,macro_overall_request_imbalance_pct_mean,macro_cpu_pct_mean,macro_ram_pct_mean,macro_sla_compliance_rate_pct_mean
+basic,basic_round_robin,Basic - Round Robin,3,18.75,6,partial,16.4833,100.0,0.0,140.6407,149.999,151.2129,2.0,7.6122,0.3581,100.0
+basic,basic_random,Basic - Random,3,18.75,6,partial,16.4833,100.0,0.0,143.3817,157.4409,158.6734,12.3333,7.6311,0.359,83.3333
+basic,basic_least_connections,Basic - Least Connections,3,18.75,6,partial,16.5,100.0,0.0,141.9933,152.0762,152.9909,2.0,7.375,0.3592,96.6667
+basic,basic_least_response_time,Basic - Least Response Time,3,18.75,6,partial,16.5,100.0,0.0,143.8062,162.0594,163.4749,213.1667,7.0284,0.3578,78.3333
+basic,basic_weighted_round_robin,Basic - Weighted Round Robin,3,100.0,6,partial,16.4833,100.0,0.0,141.1484,150.3263,151.5234,2.0,6.726,0.3585,100.0
+basic,basic_adaptive_rr_lcs,Basic - Adaptive RR/LCS,3,100.0,6,partial,16.45,100.0,0.0,145.3191,162.4241,163.7994,2.0,7.9034,0.3593,98.3333
+basic,basic_hybrid_rr_lcs,Basic - Hybrid RR/LCS 50/50,3,100.0,6,partial,16.5,100.0,0.0,144.3254,154.2031,155.5435,2.0,9.4572,0.3593,91.6667
+nginx,nginx,Nginx,0,0.0,0,no_data,None,None,None,None,None,None,None,None,None,None
+haproxy,haproxy,HAProxy,0,0.0,0,no_data,None,None,None,None,None,None,None,None,None,None
+ai,ai,AI (Not deployed),0,None,None,not_deployed,None,None,None,None,None,None,None,None,None,None

@@ -48,6 +48,7 @@ CVDHDCNTT/
 │   └── run_local.py              # Khởi chạy môi trường local
 └── utils/
     ├── load_generator.py         # Tạo tải HTTP cho benchmark
+    ├── merge_benchmarks.py       # Gộp CSV benchmark cùng schema, phát hiện cửa sổ trùng
     ├── parse_and_evaluate.py     # Phân tích và xuất báo cáo benchmark
     ├── prepare_training_data.py  # Lọc dữ liệu benchmark và tạo nhãn run-level
     ├── run_benchmark.py          # Chạy benchmark mới
@@ -68,13 +69,14 @@ Bước 2: Tùy mục tiêu mà chạy tiếp:
     - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
     Chạy 5 baseline + heuristic + hybrid RR/LCS: python utils/run_benchmark.py --architecture basic --output results/basic_routing_comparison.csv
     Chỉ so sánh heuristic và chia tải: python utils/run_benchmark.py --architecture basic --algorithms adaptive_rr_lcs,hybrid_rr_lcs --scenario steady_basic_light_30 --output results/routing_smoke.csv
-    Tạo dataset run-level từ CSV benchmark: python utils/prepare_training_data.py results/basic_routing_comparison.csv results/training_data.csv
+    Gộp benchmark cũ và mới: python utils/merge_benchmarks.py results/benchmark_all_no_ai.csv results/week5_routing_benchmark.csv --output results/week5_benchmark_combined.csv
+    Tạo dataset run-level: python utils/prepare_training_data.py results/week5_benchmark_combined.csv results/training_data_week5.csv
     Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
     <Chú ý tên file output>
     - Chạy bộ phân tích: python utils/parse_and_evaluate.py --input results/basic_routing_comparison.csv --output-dir results/evaluation_routing
 ```
 
-###### Last update: 13/10/2026
+###### Last update: 14/10/2026
 
 ## Heuristic RR/LCS
 
@@ -91,3 +93,10 @@ Các scenario kế thừa `sla_p95_limit_ms=300` và `sla_error_limit_pct=1` tro
 ## AI actions
 
 `POST /actions/execute` nhận một trong các action `SET_ALGORITHM`, `SET_WEIGHTS`, `SCALE_OUT`, hoặc `SCALE_IN`. Ví dụ: `{"action":"SET_ALGORITHM","algorithm":"least_connections"}` hoặc `{"action":"SET_WEIGHTS","weights":{"A":5,"B":3,"C":2}}`. Scale nhận `count` tùy chọn từ 1 đến 3 và hiện chỉ mô phỏng, giới hạn desired instances trong khoảng 1..6 cùng cooldown 30 giây; action không tạo/xóa backend thật và không đổi routing. Dùng `GET /actions` để xem trạng thái và lịch sử action.
+
+
+## Kết quả thực nghiệm tuần 5
+
+`results/week5_routing_benchmark.csv` ghi lại 7 thuật toán qua 3 kịch bản steady, 2 lần lặp mỗi tổ hợp. Báo cáo tổng hợp nằm trong `results/evaluation_week5_routing/`; bảng so sánh gọn ở `results/routing_comparison_summary.csv` và ghi chú ở `results/week5_routing_findings.md`. Đây là lượt đo thăm dò, chưa đại diện cho toàn bộ workload. Dataset `results/training_data_week5.csv` gộp benchmark cũ và mới, được lọc/gắn nhãn run-level; đây là dữ liệu chuẩn bị, chưa huấn luyện AI.
+
+Benchmark runner thường và runner tiếp tục ghi nhớ rồi khôi phục thuật toán cùng trạng thái auto-policy của gateway khi kết thúc.
