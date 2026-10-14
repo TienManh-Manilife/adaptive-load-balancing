@@ -19,6 +19,7 @@ VARIANTS = {
     "basic_random": "random",
     "basic_least_connections": "least_connections",
     "basic_least_response_time": "least_response_time",
+    "basic_weighted_round_robin": "weighted_round_robin",
     "basic_adaptive_rr_lcs": "adaptive_rr_lcs",
     "basic_hybrid_rr_lcs": "hybrid_rr_lcs",
 }

@@ -66,7 +66,7 @@ Bước 1: Chạy 2 file run_backends.py và run_gateway.py
 Bước 2: Tùy mục tiêu mà chạy tiếp:
     - Nếu muốn vào web dashboard thì chạy file run_local.py
     - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
-    Chạy 4 baseline + heuristic + hybrid RR/LCS: python utils/run_benchmark.py --architecture basic --output results/basic_routing_comparison.csv
+    Chạy 5 baseline + heuristic + hybrid RR/LCS: python utils/run_benchmark.py --architecture basic --output results/basic_routing_comparison.csv
     Chỉ so sánh heuristic và chia tải: python utils/run_benchmark.py --architecture basic --algorithms adaptive_rr_lcs,hybrid_rr_lcs --scenario steady_basic_light_30 --output results/routing_smoke.csv
     Tạo dataset run-level từ CSV benchmark: python utils/prepare_training_data.py results/basic_routing_comparison.csv results/training_data.csv
     Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
@@ -80,7 +80,7 @@ Bước 2: Tùy mục tiêu mà chạy tiếp:
 
 Policy tự động mặc định tắt để không ảnh hưởng baseline. Bật/tắt qua `POST /policy/auto` với JSON `{"enabled": true}` hoặc `false`; xem trạng thái qua `GET /policy/auto`. Policy dùng độ lệch số kết nối đang hoạt động, yêu cầu 3 mẫu liên tiếp và cooldown 10 giây. Lịch sử lý do nằm trong `GET /metrics-json` ở `policy_events`.
 
-Benchmark runner nhận `adaptive_rr_lcs` và `hybrid_rr_lcs` trong `--algorithms`, ghi lần lượt variant `basic_adaptive_rr_lcs` và `basic_hybrid_rr_lcs` cùng policy/action/nhánh routing vào schema CSV hiện tại. Hybrid chia request luân phiên 50/50; đây là phép thử phân luồng, không phải hai thuật toán cùng chọn backend cho một request. Bộ tạo dữ liệu huấn luyện tổng hợp theo run, ưu tiên SLA compliance rồi error/P95/load/imbalance và chia train/test theo scenario family. Đây là nhãn chọn thuật toán theo scenario; chưa phải dữ liệu trạng thái tức thời để học controller.
+Benchmark runner nhận năm thuật toán baseline (RR, Random, LCS, Least Response Time, WRR) cùng `adaptive_rr_lcs` và `hybrid_rr_lcs` trong `--algorithms`, ghi lần lượt variant `basic_adaptive_rr_lcs` và `basic_hybrid_rr_lcs` cùng policy/action/nhánh routing vào schema CSV hiện tại. Hybrid chia request luân phiên 50/50; đây là phép thử phân luồng, không phải hai thuật toán cùng chọn backend cho một request. Bộ tạo dữ liệu huấn luyện tổng hợp theo run, ưu tiên SLA compliance rồi error/P95/load/imbalance và chia train/test theo scenario family. Đây là nhãn chọn thuật toán theo scenario; chưa phải dữ liệu trạng thái tức thời để học controller.
 
 
 ## Objective và SLA mặc định

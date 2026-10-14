@@ -26,7 +26,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIOS_PATH = ROOT / "utils" / "scenarios.txt"
 DEFAULT_OUTPUT_PATH = ROOT / "results" / "results_benchmark.csv"
-BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "adaptive_rr_lcs", "hybrid_rr_lcs"]
+BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "adaptive_rr_lcs", "hybrid_rr_lcs"]
 CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_active_requests server_a_avg_processing_ms server_a_request_count server_a_error_count server_b_rps server_b_cpu_pct server_b_ram_pct server_b_active_requests server_b_avg_processing_ms server_b_request_count server_b_error_count server_c_rps server_c_cpu_pct server_c_ram_pct server_c_active_requests server_c_avg_processing_ms server_c_request_count server_c_error_count system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
 assert len(CSV_COLUMNS) == 57
 
