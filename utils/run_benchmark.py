@@ -26,7 +26,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIOS_PATH = ROOT / "utils" / "scenarios.txt"
 DEFAULT_OUTPUT_PATH = ROOT / "results" / "results_benchmark.csv"
-BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "adaptive_rr_lcs"]
+BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "adaptive_rr_lcs", "hybrid_rr_lcs"]
 CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_active_requests server_a_avg_processing_ms server_a_request_count server_a_error_count server_b_rps server_b_cpu_pct server_b_ram_pct server_b_active_requests server_b_avg_processing_ms server_b_request_count server_b_error_count server_c_rps server_c_cpu_pct server_c_ram_pct server_c_active_requests server_c_avg_processing_ms server_c_request_count server_c_error_count system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
 assert len(CSV_COLUMNS) == 57
 
@@ -247,7 +247,10 @@ class Runner:
                    p99_latency_ms=percentile(lat, .99),
                    sla_p95_limit_ms=float(s.get("sla_p95_limit_ms", 300)),
                    sla_error_limit_pct=float(s.get("sla_error_limit_pct", 1)),
-                   controller_policy=("active_connections_spread_v1" if variant == "basic_adaptive_rr_lcs" else ""),
+                   controller_policy=(
+                       "active_connections_spread_v1" if variant == "basic_adaptive_rr_lcs"
+                       else "request_split_50_50" if variant == "basic_hybrid_rr_lcs" else ""
+                   ),
                    selected_action="", notes="")
         if variant == "basic_adaptive_rr_lcs":
             actions = []
@@ -264,6 +267,16 @@ class Runner:
             row["selected_action"] = ";".join(actions)
             if algorithms:
                 row["notes"] = "algorithms=" + ",".join(algorithms)
+        elif variant == "basic_hybrid_rr_lcs":
+            counts_by_strategy = {}
+            for event in done:
+                strategy = event.get("routing_strategy", "")
+                if strategy:
+                    counts_by_strategy[strategy] = counts_by_strategy.get(strategy, 0) + 1
+            row["selected_action"] = ";".join(
+                f"{name}={count}" for name, count in sorted(counts_by_strategy.items())
+            )
+            row["notes"] = "routing_strategy_counts=" + row["selected_action"]
         # Measured client-end-to-end latency cannot isolate proxy/gateway overhead.
         # Per-backend RPS is based on successfully identified completed responses.
         counts = []

@@ -20,6 +20,7 @@ VARIANTS = {
     "basic_least_connections": "least_connections",
     "basic_least_response_time": "least_response_time",
     "basic_adaptive_rr_lcs": "adaptive_rr_lcs",
+    "basic_hybrid_rr_lcs": "hybrid_rr_lcs",
 }
 OUTPUT_COLUMNS = [
     "scenario_id", "scenario_family", "repeat_index", "seed", "workload",

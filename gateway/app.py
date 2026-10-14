@@ -482,6 +482,7 @@ async def work(body: WorkRequest):
     if not server_remote_metrics[server_id]["online"]:
         raise HTTPException(status_code=503, detail=f"Backend {server_id} is offline")
     selected_algorithm = lb.algorithm
+    selected_strategy = lb.last_strategy
     selected_policy_action = dict(policy.last_decision)
 
     started = time.perf_counter()
@@ -502,6 +503,7 @@ async def work(body: WorkRequest):
         data = response.json()
         ok = True
         result = {**data, "server_id": server_id, "routing_algorithm": selected_algorithm,
+                  "routing_strategy": selected_strategy,
                   "policy_action": selected_policy_action,
                   "total_latency_ms": round((time.perf_counter() - started) * 1000, 2)}
         return result
@@ -514,6 +516,7 @@ async def work(body: WorkRequest):
         event = {"at": time.time(), "latency_ms": elapsed * 1000.0,
                  "ok": ok, "server_id": server_id,
                  "routing_algorithm": selected_algorithm,
+                 "routing_strategy": selected_strategy,
                  "policy_action": selected_policy_action}
         request_events.append(event)
         server_events[server_id].append(event)

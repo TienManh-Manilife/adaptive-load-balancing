@@ -137,6 +137,12 @@ METRIC_DEFINITIONS: List[Dict[str, Any]] = [
 # Tra cứu nhanh theo tên metric
 _METRIC_MAP: Dict[str, Dict[str, Any]] = {m["name"]: m for m in METRIC_DEFINITIONS}
 
+# SLA is a gate: a high aggregate score cannot compensate for repeated
+# violations. The 95% compliance floor is an initial project objective.
+MIN_SLA_COMPLIANCE_RATE_PCT = 95.0
+DEFAULT_SLA_P95_LIMIT_MS = 300.0
+DEFAULT_SLA_ERROR_LIMIT_PCT = 1.0
+
 
 # ---------------------------------------------------------------------------
 # Trọng số mặc định
@@ -334,6 +340,56 @@ def _comparison_key(entry: Dict[str, Any]) -> Tuple:
     )
 
 
+def _sla_status(entry: Dict[str, Any]) -> Optional[bool]:
+    """Return pass/fail when SLA evidence exists, otherwise None.
+
+    Run-level explicit pass flags take precedence. Aggregated rows use the
+    compliance floor, with error and P95 checks when those metrics are present.
+    """
+    for key in ("all_measurement_windows_sla_pass", "sla_pass"):
+        value = entry.get(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"true", "1", "pass", "yes"}:
+                return True
+            if text in {"false", "0", "fail", "no"}:
+                return False
+
+    compliance = entry.get("sla_compliance_rate_pct")
+    if compliance is None:
+        compliance = entry.get("sla_compliance_rate_pct_mean")
+    checks = []
+    if compliance is not None:
+        try:
+            checks.append(float(compliance) >= MIN_SLA_COMPLIANCE_RATE_PCT)
+        except (TypeError, ValueError):
+            pass
+
+    error = entry.get("error_rate_pct")
+    if error is None:
+        error = entry.get("error_rate_pct_mean")
+    if error is not None:
+        try:
+            limit = float(entry.get("sla_error_limit_pct", DEFAULT_SLA_ERROR_LIMIT_PCT))
+            checks.append(float(error) <= limit)
+        except (TypeError, ValueError):
+            pass
+
+    p95 = entry.get("mean_window_p95_ms")
+    if p95 is None:
+        p95 = entry.get("mean_window_p95_ms_mean")
+    if p95 is not None:
+        try:
+            limit = float(entry.get("sla_p95_limit_ms", DEFAULT_SLA_P95_LIMIT_MS))
+            checks.append(float(p95) <= limit)
+        except (TypeError, ValueError):
+            pass
+
+    return all(checks) if checks else None
+
+
 def rerank(entries: Sequence[Dict[str, Any]],
            weights: Optional[Dict[str, float]] = None,
            metric_overrides: Optional[Dict[str, Dict[str, float]]] = None,
@@ -404,6 +460,8 @@ def rerank(entries: Sequence[Dict[str, Any]],
         result = dict(entry)
         result["normalized_scores"] = norm
         result["composite_score"] = score
+        result["sla_status"] = _sla_status(entry)
+        result["sla_eligible"] = result["sla_status"] is True
         result["comparison_group"] = "|".join(str(x) for x in _comparison_key(entry))
         enriched.append(result)
 
@@ -414,9 +472,14 @@ def rerank(entries: Sequence[Dict[str, Any]],
         groups[_comparison_key(item)].append(item)
 
     for group_entries in groups.values():
-        # Sắp xếp giảm dần theo composite_score (cao = tốt)
+        # SLA pass first, unknown SLA evidence next, and known failures last.
+        # Composite score orders entries within each SLA tier.
         group_entries.sort(
-            key=lambda x: (x["composite_score"] is not None, x["composite_score"] or 0),
+            key=lambda x: (
+                2 if x["sla_status"] is True else 1 if x["sla_status"] is None else 0,
+                x["composite_score"] is not None,
+                x["composite_score"] or 0,
+            ),
             reverse=True,
         )
         for rank, item in enumerate(group_entries, start=1):

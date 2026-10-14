@@ -9,6 +9,7 @@ class LoadBalancer:
         "least_connections",
         "least_response_time",
         "weighted_round_robin",
+        "hybrid_rr_lcs",
     )
 
     def __init__(self, backends: List[str]):
@@ -18,6 +19,8 @@ class LoadBalancer:
         self.algorithm = "round_robin"
         self.rng = random.Random()
         self.rr_index = 0
+        self.hybrid_rr_lcs_cursor = 0
+        self.last_strategy = self.algorithm
         self.active_conns: Dict[str, int] = {b: 0 for b in backends}
         # None means that backend has not completed a request yet.
         self.response_times: Dict[str, Optional[float]] = {b: None for b in backends}
@@ -123,13 +126,22 @@ class LoadBalancer:
         if not available:
             return ""
 
+        if self.algorithm == "hybrid_rr_lcs":
+            # Deterministic 50/50 request split for controlled experiments.
+            use_round_robin = self.hybrid_rr_lcs_cursor % 2 == 0
+            self.hybrid_rr_lcs_cursor += 1
+            if use_round_robin:
+                self.last_strategy = "round_robin"
+                return self._round_robin_from(available)
+            self.last_strategy = "least_connections"
+            return self._least_connections_from(available)
+
+        self.last_strategy = self.algorithm
         if self.algorithm == "random":
             return self.rng.choice(available)
 
         if self.algorithm == "least_connections":
-            minimum = min(self.active_conns.get(b, 0) for b in available)
-            tied = [b for b in available if self.active_conns.get(b, 0) == minimum]
-            return self._round_robin_from(tied)
+            return self._least_connections_from(available)
 
         if self.algorithm == "least_response_time":
             # First gather one observation from each backend. When several are
@@ -155,6 +167,11 @@ class LoadBalancer:
 
         return self._round_robin_from(available)
 
+    def _least_connections_from(self, available: List[str]) -> str:
+        minimum = min(self.active_conns.get(b, 0) for b in available)
+        tied = [b for b in available if self.active_conns.get(b, 0) == minimum]
+        return self._round_robin_from(tied)
+
     def record_start(self, backend: str) -> None:
         self.active_conns[backend] = self.active_conns.get(backend, 0) + 1
 
@@ -171,6 +188,8 @@ class LoadBalancer:
 
     def reset_stats(self) -> None:
         self.rr_index = 0
+        self.hybrid_rr_lcs_cursor = 0
+        self.last_strategy = self.algorithm
         self.active_conns = {b: 0 for b in self.backends}
         self.response_times = {b: None for b in self.backends}
         self._wrr_current = {b: 0 for b in self.backends}
@@ -185,4 +204,6 @@ class LoadBalancer:
                 for b, v in self.response_times.items()
             },
             "wrr_weights": dict(self._wrr_weights),
+            "last_routing_strategy": self.last_strategy,
+            "hybrid_split": {"round_robin": 0.5, "least_connections": 0.5},
         }
