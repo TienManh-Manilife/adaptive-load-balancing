@@ -51,6 +51,16 @@ server_events: Dict[str, Deque[dict]] = {
 }
 metric_history: Deque[dict] = deque(maxlen=HISTORY_POINTS)
 policy_events: Deque[dict] = deque(maxlen=1000)
+action_events: Deque[dict] = deque(maxlen=1000)
+SIMULATED_SCALE = {
+    "mode": "simulation_only",
+    "configured_backends": len(BACKENDS),
+    "desired_instances": len(BACKENDS),
+    "minimum_instances": 1,
+    "maximum_instances": len(BACKENDS) + 3,
+    "cooldown_seconds": 30,
+    "last_action_monotonic": 0.0,
+}
 
 active_requests = 0
 total_requests = 0
@@ -213,6 +223,8 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         "routing": lb.snapshot(),
         "policy": policy.snapshot(),
         "policy_events": list(policy_events),
+        "actions": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
+        "action_events": list(action_events),
         "servers": {
             server_id: server_snapshot(server_id, now)
             for server_id in BACKENDS
@@ -299,6 +311,75 @@ def set_weights(weights: Dict[str, int]):
 @app.get("/weights")
 def get_weights():
     return {"weights": lb.get_weights(), **lb.snapshot()}
+
+
+class ActionRequest(BaseModel):
+    action: Literal["SET_ALGORITHM", "SET_WEIGHTS", "SCALE_OUT", "SCALE_IN"]
+    algorithm: Optional[str] = None
+    weights: Optional[Dict[str, int]] = None
+    count: int = Field(default=1, ge=1, le=3)
+
+
+@app.get("/actions")
+def get_action_state():
+    return {
+        "supported_actions": ["SET_ALGORITHM", "SET_WEIGHTS", "SCALE_OUT", "SCALE_IN"],
+        "weights": lb.get_weights(),
+        "routing": lb.snapshot(),
+        "scale": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
+        "recent_actions": list(action_events),
+    }
+
+
+@app.post("/actions/execute")
+def execute_action(body: ActionRequest):
+    now_wall = time.time()
+    if body.action == "SET_ALGORITHM":
+        if not body.algorithm or not lb.set_algorithm(body.algorithm):
+            raise HTTPException(status_code=400, detail={
+                "message": "Invalid or missing algorithm",
+                "valid": list(lb.VALID_ALGORITHMS),
+            })
+        policy.set_enabled(False)
+        policy.current_algorithm = lb.algorithm
+        outcome = {"executed": True, "algorithm": lb.algorithm}
+    elif body.action == "SET_WEIGHTS":
+        if body.weights is None:
+            raise HTTPException(status_code=400, detail="weights is required")
+        old_weights = lb.get_weights()
+        if not lb.set_weights(body.weights):
+            lb.set_weights(old_weights)
+            raise HTTPException(status_code=400, detail="At least one backend weight must be positive")
+        outcome = {"executed": True, "weights": lb.get_weights()}
+    else:
+        now_mono = time.monotonic()
+        elapsed = now_mono - SIMULATED_SCALE["last_action_monotonic"]
+        if elapsed < SIMULATED_SCALE["cooldown_seconds"]:
+            raise HTTPException(status_code=429, detail={
+                "message": "Scale action is in cooldown",
+                "retry_after_seconds": round(SIMULATED_SCALE["cooldown_seconds"] - elapsed, 2),
+            })
+        delta = body.count if body.action == "SCALE_OUT" else -body.count
+        desired = SIMULATED_SCALE["desired_instances"] + delta
+        if desired < SIMULATED_SCALE["minimum_instances"] or desired > SIMULATED_SCALE["maximum_instances"]:
+            raise HTTPException(status_code=400, detail={
+                "message": "Requested simulated capacity is outside configured bounds",
+                "minimum_instances": SIMULATED_SCALE["minimum_instances"],
+                "maximum_instances": SIMULATED_SCALE["maximum_instances"],
+            })
+        previous = SIMULATED_SCALE["desired_instances"]
+        SIMULATED_SCALE["desired_instances"] = desired
+        SIMULATED_SCALE["last_action_monotonic"] = now_mono
+        outcome = {
+            "executed": False,
+            "simulated": True,
+            "reason": "No backend lifecycle manager is configured; routing capacity is unchanged",
+            "previous_desired_instances": previous,
+            "desired_instances": desired,
+        }
+    event = {"at": now_wall, "action": body.action, **outcome}
+    action_events.append(event)
+    return {"status": "success", **event}
 
 
 async def _poll_backend(server_id: str, client: httpx.AsyncClient):
@@ -597,6 +678,9 @@ async def reset_experiment():
     request_events.clear()
     metric_history.clear()
     policy_events.clear()
+    action_events.clear()
+    SIMULATED_SCALE["desired_instances"] = SIMULATED_SCALE["configured_backends"]
+    SIMULATED_SCALE["last_action_monotonic"] = 0.0
     for events in server_events.values():
         events.clear()
 

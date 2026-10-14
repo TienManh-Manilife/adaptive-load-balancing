@@ -81,3 +81,8 @@ Bước 2: Tùy mục tiêu mà chạy tiếp:
 Policy tự động mặc định tắt để không ảnh hưởng baseline. Bật/tắt qua `POST /policy/auto` với JSON `{"enabled": true}` hoặc `false`; xem trạng thái qua `GET /policy/auto`. Policy dùng độ lệch số kết nối đang hoạt động, yêu cầu 3 mẫu liên tiếp và cooldown 10 giây. Lịch sử lý do nằm trong `GET /metrics-json` ở `policy_events`.
 
 Benchmark runner nhận `adaptive_rr_lcs` trong `--algorithms` và ghi kết quả dưới variant `basic_adaptive_rr_lcs`, cùng policy/action/thuật toán được dùng vào schema CSV hiện tại. Bộ tạo dữ liệu huấn luyện tổng hợp theo run, ưu tiên SLA compliance rồi error/P95/load/imbalance và chia train/test theo scenario family. Đây là nhãn chọn thuật toán theo scenario; chưa phải dữ liệu trạng thái tức thời để học controller.
+
+
+## AI actions
+
+`POST /actions/execute` nhận một trong các action `SET_ALGORITHM`, `SET_WEIGHTS`, `SCALE_OUT`, hoặc `SCALE_IN`. Ví dụ: `{"action":"SET_ALGORITHM","algorithm":"least_connections"}` hoặc `{"action":"SET_WEIGHTS","weights":{"A":5,"B":3,"C":2}}`. Scale nhận `count` tùy chọn từ 1 đến 3 và hiện chỉ mô phỏng, giới hạn desired instances trong khoảng 1..6 cùng cooldown 30 giây; action không tạo/xóa backend thật và không đổi routing. Dùng `GET /actions` để xem trạng thái và lịch sử action.
