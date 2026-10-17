@@ -112,14 +112,14 @@ def get_metrics():
     return {
         "server_id": SERVER_ID,
         "port": PORT,
-        "cpu_percent": round(process.cpu_percent(interval=None), 2),
-        "ram_percent": round(process.memory_percent(), 3),
-        "ram_mb": round(memory_info.rss / (1024 * 1024), 2),
-        "active_requests": active_requests,
-        "request_count": request_count,
-        "completed_count": completed_count,
-        "error_count": error_count,
-        "avg_processing_time_ms": round(avg_processing_ms, 2),
+        "cpu_percent": round(process.cpu_percent(interval=None), 2),    # %CPU đang hoạt động
+        "ram_percent": round(process.memory_percent(), 3),              # % RAM so với tổng RAM hệ thống
+        "ram_mb": round(memory_info.rss / (1024 * 1024), 2),            # MB RAM process đang chiếu
+        "active_requests": active_requests,                             # Số lượng request đang được xử lý
+        "request_count": request_count,                                 # Tổng số request đã nhận
+        "completed_count": completed_count,                             # Tổng số request đã hoàn thành
+        "error_count": error_count,                                     # Tổng số request bị lỗi
+        "avg_processing_time_ms": round(avg_processing_ms, 2),          # Thời gian xử lý trung bình (ms)
     }
 
 

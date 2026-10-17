@@ -87,14 +87,14 @@ backend_client: Optional[httpx.AsyncClient] = None
 load_state = {
     "running": False,
     "preset": None,
-    "target_rps": 0.0,
-    "duration_s": 0.0,
-    "payload_size": 100,
-    "workload": "light",
-    "started_at": None,
-    "generated": 0,
-    "client_completed": 0,
-    "client_failed": 0,
+    "target_rps": 0.0,      # Mục tiêu RPS
+    "duration_s": 0.0,      # Thời gian chạy thử nghiệm (s)
+    "payload_size": 100,    # Kích thước payload (byte)
+    "workload": "light",    # Loại workload: light, medium, heavy
+    "started_at": None,     # Thời gian bắt đầu thử nghiệm (timestamp)
+    "generated": 0,         # Số lượng request đã được tạo ra
+    "client_completed": 0,  # Số lượng request đã hoàn thành bởi client
+    "client_failed": 0,     # Số lượng request thất bại bởi client
 }
 
 
@@ -146,14 +146,14 @@ def _event_metrics(events: Deque[dict], now: Optional[float] = None) -> dict:
         effective_span = WINDOW_SECONDS
 
     return {
-        "requests_in_window": len(recent),
-        "rps": round(len(recent) / effective_span, 2),
-        "throughput_rps": round(successes / effective_span, 2),
-        "avg_latency_ms": round(statistics.fmean(latencies), 2) if latencies else 0.0,
-        "p50_latency_ms": round(percentile(latencies, 0.50), 2),
-        "p95_latency_ms": round(percentile(latencies, 0.95), 2),
-        "p99_latency_ms": round(percentile(latencies, 0.99), 2),
-        "error_rate": round(errors / len(recent), 4) if recent else 0.0,
+        "requests_in_window": len(recent), # Số request trong 10s qua
+        "rps": round(len(recent) / effective_span, 2), # Số request/giây
+        "throughput_rps": round(successes / effective_span, 2), # Số request thành công/giây
+        "avg_latency_ms": round(statistics.fmean(latencies), 2) if latencies else 0.0, # Độ trễ trung bình (ms)
+        "p50_latency_ms": round(percentile(latencies, 0.50), 2), # Độ trễ p50 (ms)
+        "p95_latency_ms": round(percentile(latencies, 0.95), 2), # Độ trễ p95 (ms)
+        "p99_latency_ms": round(percentile(latencies, 0.99), 2), # Độ trễ p99 (ms)
+        "error_rate": round(errors / len(recent), 4) if recent else 0.0, # Tỷ lệ lỗi trong 10s qua
     }
 
 
@@ -214,10 +214,10 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         **global_metrics,
         "active_requests": active_requests,
         "totals": {
-            "requests": total_requests,
-            "successful": successful_requests,
-            "failed": failed_requests,
-            "uptime_s": round(now - started_at, 1),
+            "requests": total_requests, # Tổng số request đã nhận
+            "successful": successful_requests, # Tổng số request thành công
+            "failed": failed_requests, # Tổng số request thất bại
+            "uptime_s": round(now - started_at, 1), # Tổng thời gian hoạt động của gateway (s)
         },
         "load": dict(load_state),
         "routing": lb.snapshot(),

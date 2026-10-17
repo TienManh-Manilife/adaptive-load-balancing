@@ -132,8 +132,8 @@ class Runner:
                 header = next(csv.reader(file))
             if header != CSV_COLUMNS:
                 raise ValueError("Existing CSV has incompatible schema; select another --output path. No data modified.")
-            if self.out.resolve() == DEFAULT_OUTPUT_PATH.resolve():
-                raise ValueError("Default CSV already exists; specify --output results/new_results.csv to keep legacy data separate.")
+            if self.out.resolve() == DEFAULT_OUTPUT_PATH.resolve() and not self.args.resume:
+                raise ValueError("Default CSV already exists; use --resume to continue it, or choose another --output path.")
         else:
             with self.out.open("w", newline="", encoding="utf-8-sig") as file:
                 csv.writer(file).writerow(CSV_COLUMNS)
@@ -373,12 +373,44 @@ class Runner:
                 if not samples:
                     raise RuntimeError("No backend metric samples")
                 rows, idx = [], 1
-                for ph in phases:
-                    start, end = ph["started_at"], ph["started_at"] + ph["duration"]
-                    for w in range(math.ceil(ph["duration"])):
-                        a, b = start + w, min(start + w + 1, end)
-                        rows.append(self.row(s, arch, variant, run_id, rep, seed, idx, ph, a, b, events, samples, finish["skipped"]))
+
+                # Build a contiguous measurement timeline.
+                #
+                # The load generator may introduce a tiny scheduling gap between two
+                # consecutive phases (especially in long ramp/wave scenarios).  The
+                # old code used started_at + configured duration for every phase, so
+                # requests completing inside such inter-phase gaps were not assigned
+                # to any CSV window and triggered "Lost request accounting".
+                #
+                # For every phase except the last one, use the next phase's actual
+                # started_at as the current phase's effective end. This makes adjacent
+                # measurement windows contiguous without overlapping them.
+                for phase_idx, ph in enumerate(phases):
+                    start = ph["started_at"]
+                    if phase_idx + 1 < len(phases):
+                        end = phases[phase_idx + 1]["started_at"]
+                    else:
+                        end = ph["started_at"] + ph["duration"]
+
+                    if end <= start:
+                        raise RuntimeError(
+                            f"Invalid phase timing: {ph.get('name')} end={end} <= start={start}"
+                        )
+
+                    actual_phase_duration = end - start
+                    for w in range(math.ceil(actual_phase_duration)):
+                        a = start + w
+                        b = min(a + 1, end)
+                        if b <= a:
+                            continue
+                        rows.append(
+                            self.row(
+                                s, arch, variant, run_id, rep, seed, idx,
+                                ph, a, b, events, samples, finish["skipped"]
+                            )
+                        )
                         idx += 1
+
                 last_end = phases[-1]["started_at"] + phases[-1]["duration"]
                 latest = max((e["completed_at"] for e in measured_requests), default=last_end)
                 for w in range(math.ceil(max(0, latest-last_end))):
@@ -388,7 +420,27 @@ class Runner:
                     idx += 1
                 accounted = sum(int(r["total_requests"]) for r in rows)
                 if accounted != len(measured_requests):
-                    raise RuntimeError(f"Lost request accounting: completed {accounted}/{len(measured_requests)}")
+                    # Give enough timing information to diagnose any genuinely
+                    # unaccounted request instead of failing with only two counts.
+                    first_start = phases[0]["started_at"]
+                    covered_last_end = max(
+                        last_end,
+                        max(
+                            (e["completed_at"] for e in measured_requests),
+                            default=last_end
+                        )
+                    )
+                    outside = [
+                        e for e in measured_requests
+                        if e.get("completed_at") is None
+                        or e["completed_at"] < first_start
+                        or e["completed_at"] >= covered_last_end + 1e-9
+                    ]
+                    raise RuntimeError(
+                        "Lost request accounting after contiguous-window repair: "
+                        f"completed {accounted}/{len(measured_requests)}; "
+                        f"outside_timeline={len(outside)}"
+                    )
                 if finish["skipped"]:
                     print(f"[WARN] {finish['skipped']} missed scheduling slots; actual load below target")
                 if any("invalid experiment window" in r["notes"] for r in rows):
@@ -401,6 +453,89 @@ class Runner:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate(timeout=10)
+
+    def _is_complete_run_group(self, rows, scenario):
+        """Return True when a previously written run contains every expected measurement window.
+
+        Drain windows are intentionally ignored because their count depends on how long
+        outstanding requests take to finish. A run is considered complete only when
+        every configured measurement phase has exactly the expected number of windows.
+        """
+        if not rows:
+            return False
+
+        expected = {}
+        for phase in phases_for(scenario, self.args.duration):
+            expected[phase["name"]] = expected.get(phase["name"], 0) + math.ceil(phase["duration"])
+
+        observed = {}
+        for row in rows:
+            phase = row.get("phase", "")
+            if phase == "drain":
+                continue
+            observed[phase] = observed.get(phase, 0) + 1
+
+        return observed == expected
+
+    def completed_run_keys(self, scenarios):
+        """Read the existing CSV and return completed logical run keys.
+
+        Key format:
+            (scenario_id, architecture, architecture_variant, repeat_index)
+
+        A different benchmark_id after restarting is fine: --resume treats the output
+        CSV itself as the checkpoint.
+        """
+        if not self.args.resume or not self.out.exists() or self.out.stat().st_size == 0:
+            return set()
+
+        scenario_map = {s["id"]: s for s in scenarios}
+        by_run_id = {}
+
+        with self.out.open(newline="", encoding="utf-8-sig") as file:
+            reader = csv.DictReader(file)
+            if reader.fieldnames != CSV_COLUMNS:
+                raise ValueError("Cannot resume: existing CSV schema is incompatible.")
+            for row in reader:
+                run_id = row.get("run_id", "")
+                if run_id:
+                    by_run_id.setdefault(run_id, []).append(row)
+
+        complete = set()
+        incomplete = []
+
+        for run_id, run_rows in by_run_id.items():
+            first = run_rows[0]
+            scenario_id = first.get("scenario_id", "")
+            scenario = scenario_map.get(scenario_id)
+            if scenario is None:
+                # Rows belonging to scenarios not selected in this invocation are left untouched.
+                continue
+
+            try:
+                repeat_index = int(first.get("repeat_index", ""))
+            except (TypeError, ValueError):
+                incomplete.append(run_id)
+                continue
+
+            key = (
+                scenario_id,
+                first.get("architecture", ""),
+                first.get("architecture_variant", ""),
+                repeat_index,
+            )
+
+            if self._is_complete_run_group(run_rows, scenario):
+                complete.add(key)
+            else:
+                incomplete.append(run_id)
+
+        print(f"[RESUME] Existing CSV: {len(by_run_id)} run_id(s), "
+              f"{len(complete)} complete logical run(s).")
+        if incomplete:
+            print(f"[RESUME][WARN] {len(incomplete)} incomplete run_id(s) detected. "
+                  "They are NOT considered complete and will be rerun.")
+        return complete
 
     def close(self):
         try:
@@ -439,6 +574,8 @@ def main():
     parser.add_argument("--cooldown", "-c", type=float)
     parser.add_argument("--max-pending", type=int, default=250)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume an existing output CSV and skip completed scenario/variant/repeat runs")
     args = parser.parse_args()
     defaults, scenarios = parse_scenarios(args.scenarios_file)
     selected = {s.strip() for s in args.scenario.split(",")} if args.scenario else None
@@ -487,16 +624,54 @@ def main():
         skipped = len(candidates) - len(active)
         if skipped:
             print(f"[SKIP] {skipped} AI scenarios: --ai-url is unset; no synthetic results")
+
+        completed = runner.completed_run_keys(active)
+
+        planned = []
         for scenario in active:
             arch = scenario["architecture"]
-            runner.ready(arch)
-            phase_list = phases_for(scenario, args.duration)
-            for rep in range(1, int(args.repeat if args.repeat is not None else scenario["repeat"]) + 1):
+            repeats = int(args.repeat if args.repeat is not None else scenario["repeat"])
+            for rep in range(1, repeats + 1):
                 for algo in (algos if arch == "basic" else [None]):
-                    total += runner.execute(scenario, arch, algo, rep, int(scenario.get("seed", defaults["seed"])), phase_list)
-                    cooldown = float(args.cooldown if args.cooldown is not None else scenario["cooldown"])
-                    if cooldown:
-                        time.sleep(cooldown)
+                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
+                    planned.append((scenario["id"], arch, variant, rep))
+
+        if args.resume:
+            already_done = sum(key in completed for key in planned)
+            print(f"[RESUME] Planned logical runs: {len(planned)} | "
+                  f"already complete: {already_done} | remaining: {len(planned) - already_done}")
+
+        for scenario in active:
+            arch = scenario["architecture"]
+            phase_list = phases_for(scenario, args.duration)
+            repeats = int(args.repeat if args.repeat is not None else scenario["repeat"])
+
+            scenario_jobs = []
+            for rep in range(1, repeats + 1):
+                for algo in (algos if arch == "basic" else [None]):
+                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
+                    key = (scenario["id"], arch, variant, rep)
+                    scenario_jobs.append((rep, algo, key))
+
+            remaining_jobs = [job for job in scenario_jobs if job[2] not in completed]
+            if not remaining_jobs:
+                if args.resume:
+                    print(f"[RESUME][SKIP] scenario complete: {scenario['id']}")
+                continue
+
+            runner.ready(arch)
+
+            for rep, algo, key in remaining_jobs:
+                if args.resume:
+                    print(f"[RESUME][RUN] {scenario['id']} | {key[2]} | repeat {rep}")
+                total += runner.execute(
+                    scenario, arch, algo, rep,
+                    int(scenario.get("seed", defaults["seed"])),
+                    phase_list
+                )
+                cooldown = float(args.cooldown if args.cooldown is not None else scenario["cooldown"])
+                if cooldown:
+                    time.sleep(cooldown)
         print(f"[COMPLETE] {total} CSV rows in {args.output}")
     finally:
         runner.close()
