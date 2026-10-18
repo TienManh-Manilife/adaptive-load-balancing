@@ -84,6 +84,36 @@ load_state = {
     "client_failed": 0,
 }
 
+ai_auto_state = {
+    "enabled": False,
+    "target_p95_ms": 120.0,
+    "strategy": "cost_latency_balance",
+    "last_action": "Heterogeneous cloud baseline (A: 2GiB, B: 4GiB, C: 8GiB)",
+    "last_action_time": None,
+    "actions_count": 0,
+}
+ai_scaling_log: Deque[dict] = deque(maxlen=50)
+
+
+class ServerTuneConfig(BaseModel):
+    allocated_ram_gib: Optional[float] = None
+    allocated_cpu_cores: Optional[float] = None
+    intensity_pct: Optional[float] = None
+
+
+class AITuneRequest(BaseModel):
+    server_id: Optional[str] = None
+    allocated_ram_gib: Optional[float] = None
+    allocated_cpu_cores: Optional[float] = None
+    intensity_pct: Optional[float] = None
+    servers: Optional[Dict[str, ServerTuneConfig]] = None
+
+
+class AIAutoModeRequest(BaseModel):
+    enabled: bool = True
+    target_p95_ms: Optional[float] = 120.0
+    strategy: Optional[str] = "cost_latency_balance"
+
 
 class WorkRequest(BaseModel):
     payload_size: int = Field(default=100, ge=1, le=10000)
@@ -172,6 +202,18 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
     backend_request_count = _extract_number(metrics, "request_count", "requests")
     backend_error_count = _extract_number(metrics, "error_count", "errors")
 
+    cloud_limits = metrics.get("cloud_limits") or {
+        "max_ram_gib": 2.0 if server_id == "A" else (4.0 if server_id == "B" else 8.0),
+        "max_cpu_cores": 1.0 if server_id == "A" else (2.0 if server_id == "B" else 4.0),
+        "max_storage_gib": 10.0 if server_id == "A" else (20.0 if server_id == "B" else 40.0),
+    }
+    ai_allocation = metrics.get("ai_allocation") or {
+        "allocated_ram_gib": round(cloud_limits["max_ram_gib"] * 0.5, 2),
+        "allocated_cpu_cores": round(cloud_limits["max_cpu_cores"] * 0.5, 2),
+        "intensity_pct": 50.0,
+        "speedup_factor": 1.0,
+    }
+
     return {
         "server_id": server_id,
         "url": BACKENDS[server_id],
@@ -187,6 +229,8 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
         "avg_processing_time_ms": round(float(processing_ms), 2) if processing_ms is not None else None,
         "backend_request_count": int(backend_request_count) if backend_request_count is not None else None,
         "backend_error_count": int(backend_error_count) if backend_error_count is not None else None,
+        "cloud_limits": cloud_limits,
+        "ai_allocation": ai_allocation,
         "totals": dict(server_totals[server_id]),
         "backend_metrics": metrics,
     }
@@ -195,6 +239,11 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
 def metrics_snapshot(include_history: bool = True) -> Dict:
     now = time.time()
     global_metrics = _event_metrics(request_events, now)
+    total_allocated_ram = round(sum(
+        (server_remote_metrics.get(s, {}).get("metrics") or {}).get("ai_allocation", {}).get("allocated_ram_gib", 1.0)
+        for s in BACKENDS
+    ), 2)
+
     snapshot = {
         "timestamp": now,
         "window_seconds": WINDOW_SECONDS,
@@ -208,6 +257,16 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         },
         "load": dict(load_state),
         "routing": lb.snapshot(),
+        "ai_orchestrator": {
+            "auto_scaling_enabled": ai_auto_state["enabled"],
+            "target_p95_ms": ai_auto_state["target_p95_ms"],
+            "strategy": ai_auto_state["strategy"],
+            "last_action": ai_auto_state["last_action"],
+            "last_action_time": ai_auto_state["last_action_time"],
+            "actions_count": ai_auto_state["actions_count"],
+            "total_allocated_ram_gib": total_allocated_ram,
+            "scaling_log": list(ai_scaling_log),
+        },
         "servers": {
             server_id: server_snapshot(server_id, now)
             for server_id in BACKENDS
@@ -246,6 +305,74 @@ def get_algorithm():
 def set_benchmark_seed(seed: int):
     lb.set_seed(seed)
     return {"seed": seed, "ok": True}
+
+
+@app.get("/api/ai/state")
+def get_ai_state():
+    return {
+        "auto_scaler": dict(ai_auto_state),
+        "scaling_log": list(ai_scaling_log),
+        "routing": lb.snapshot(),
+        "servers": {server_id: server_snapshot(server_id) for server_id in BACKENDS},
+    }
+
+
+@app.post("/api/ai/tune")
+async def ai_tune_resource(req: AITuneRequest):
+    """AI control endpoint to dynamically adjust server resource within [0.0, MAX]."""
+    results = {}
+    async with httpx.AsyncClient(timeout=4.0) as client:
+        if req.servers:
+            for s_id, conf in req.servers.items():
+                if s_id in BACKENDS:
+                    body = conf.model_dump(exclude_none=True)
+                    try:
+                        resp = await client.post(f"{BACKENDS[s_id]}/resource/tune", json=body)
+                        results[s_id] = resp.json()
+                    except Exception as exc:
+                        results[s_id] = {"error": str(exc)}
+        elif req.server_id and req.server_id in BACKENDS:
+            body = req.model_dump(exclude_none=True)
+            body.pop("server_id", None)
+            body.pop("servers", None)
+            try:
+                resp = await client.post(f"{BACKENDS[req.server_id]}/resource/tune", json=body)
+                results[req.server_id] = resp.json()
+            except Exception as exc:
+                results[req.server_id] = {"error": str(exc)}
+        else:
+            raise HTTPException(status_code=400, detail="Must provide server_id or servers map")
+
+    summary_str = f"Tuned servers: {list(results.keys())}"
+    ai_auto_state["last_action"] = summary_str
+    ai_auto_state["last_action_time"] = time.time()
+    ai_auto_state["actions_count"] += 1
+    ai_scaling_log.append({
+        "at": time.time(),
+        "type": "tune",
+        "details": results,
+    })
+    return {"status": "success", "results": results}
+
+
+@app.post("/api/ai/auto-mode")
+async def toggle_ai_auto_mode(req: AIAutoModeRequest):
+    ai_auto_state["enabled"] = req.enabled
+    if req.target_p95_ms:
+        ai_auto_state["target_p95_ms"] = req.target_p95_ms
+    if req.strategy:
+        ai_auto_state["strategy"] = req.strategy
+
+    status_str = f"AI Auto Scaling {'ENABLED' if req.enabled else 'DISABLED'}"
+    ai_auto_state["last_action"] = status_str
+    ai_auto_state["last_action_time"] = time.time()
+    ai_scaling_log.append({
+        "at": time.time(),
+        "type": "mode_change",
+        "enabled": req.enabled,
+        "details": status_str,
+    })
+    return {"status": "success", "auto_scaler": dict(ai_auto_state)}
 
 
 
@@ -309,16 +436,76 @@ async def startup_tasks():
                 })
                 await asyncio.sleep(1)
 
+    async def ai_scaler():
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            last_tier = None
+            while True:
+                await asyncio.sleep(2.0)
+                if not ai_auto_state["enabled"]:
+                    continue
+
+                snap = metrics_snapshot(include_history=False)
+                rps = snap["rps"]
+                p95 = snap["p95_latency_ms"]
+
+                if rps >= 12.0 or p95 >= 100.0:
+                    tier = "peak"
+                    allocations = {
+                        "A": {"allocated_ram_gib": 2.0, "allocated_cpu_cores": 1.0},
+                        "B": {"allocated_ram_gib": 3.5, "allocated_cpu_cores": 1.8},
+                        "C": {"allocated_ram_gib": 8.0, "allocated_cpu_cores": 4.0},
+                    }
+                    action_summary = "High load detected: Server C scaled to 8GiB RAM (4 cores), B to 3.5GiB, A to 2GiB"
+                elif rps >= 3.0:
+                    tier = "medium"
+                    allocations = {
+                        "A": {"allocated_ram_gib": 1.0, "allocated_cpu_cores": 0.5},
+                        "B": {"allocated_ram_gib": 2.0, "allocated_cpu_cores": 1.0},
+                        "C": {"allocated_ram_gib": 4.0, "allocated_cpu_cores": 2.0},
+                    }
+                    action_summary = "Medium load: Server C scaled to 4GiB RAM, B to 2GiB, A to 1GiB"
+                else:
+                    tier = "eco"
+                    allocations = {
+                        "A": {"allocated_ram_gib": 0.5, "allocated_cpu_cores": 0.25},
+                        "B": {"allocated_ram_gib": 1.0, "allocated_cpu_cores": 0.5},
+                        "C": {"allocated_ram_gib": 1.5, "allocated_cpu_cores": 0.75},
+                    }
+                    action_summary = "Low load: Server C scaled down to 1.5GiB, B to 1GiB, A to 0.5GiB (Eco mode)"
+
+                if tier != last_tier:
+                    last_tier = tier
+                    ai_auto_state["last_action"] = action_summary
+                    ai_auto_state["last_action_time"] = time.time()
+                    ai_auto_state["actions_count"] += 1
+                    ai_scaling_log.append({
+                        "at": time.time(),
+                        "type": "auto_scale",
+                        "tier": tier,
+                        "rps": rps,
+                        "p95": p95,
+                        "action": action_summary,
+                        "allocations": allocations,
+                    })
+                    for sid, conf in allocations.items():
+                        if sid in BACKENDS:
+                            try:
+                                await client.post(f"{BACKENDS[sid]}/resource/tune", json=conf)
+                            except Exception:
+                                pass
+
     app.state.sampler_task = asyncio.create_task(sampler())
+    app.state.ai_scaler_task = asyncio.create_task(ai_scaler())
 
 
 @app.on_event("shutdown")
 async def close_clients():
     await _cancel_load_task()
-    task = getattr(app.state, "sampler_task", None)
-    if task is not None:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    for task_name in ("sampler_task", "ai_scaler_task"):
+        task = getattr(app.state, task_name, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     if backend_client is not None:
         await backend_client.aclose()
 

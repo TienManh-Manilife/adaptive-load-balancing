@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-b
+  namespace: adaptive-orchestrator
+  labels:
+    app: backend-b
+    tier: medium-standard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend-b
+  template:
+    metadata:
+      labels:
+        app: backend-b
+        tier: medium-standard
+    spec:
+      containers:
+      - name: backend-b
+        image: adaptive-orchestrator:latest
+        imagePullPolicy: IfNotPresent
+        command:
+        - python
+        - -m
+        - uvicorn
+        - backend_servers.server:app
+        - --host
+        - 0.0.0.0
+        - --port
+        - "8002"
+        workingDir: /app
+        env:
+        - name: SERVER_ID
+          value: "B"
+        - name: PORT
+          value: "8002"
+        - name: MAX_RAM_GIB
+          value: "4.0"
+        - name: MAX_CPU_CORES
+          value: "2.0"
+        - name: MAX_STORAGE_GIB
+          value: "20.0"
+        - name: ALLOCATED_RAM_GIB
+          value: "2.0"
+        - name: ALLOCATED_CPU_CORES
+          value: "1.0"
+        ports:
+        - containerPort: 8002
+          name: http
+        resources:
+          # Cloud Maximum Limit for Server B: 4 GiB RAM, 2 Cores CPU
+          limits:
+            cpu: "2000m"
+            memory: "4Gi"
+            ephemeral-storage: "20Gi"
+          # Baseline Requests
+          requests:
+            cpu: "500m"
+            memory: "1024Mi"
+            ephemeral-storage: "5Gi"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8002
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8002
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: app-storage
+          mountPath: /data
+      volumes:
+      - name: app-storage
+        emptyDir:
+          sizeLimit: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-b
+  namespace: adaptive-orchestrator
+spec:
+  selector:
+    app: backend-b
+  ports:
+  - port: 8002
+    targetPort: 8002
+    name: http

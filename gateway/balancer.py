@@ -8,6 +8,7 @@ class LoadBalancer:
         "random",
         "least_connections",
         "least_response_time",
+        "adaptive_ai",
     )
 
     def __init__(self, backends: List[str]):
@@ -68,16 +69,12 @@ class LoadBalancer:
             return self._round_robin_from(tied)
 
         if self.algorithm == "least_response_time":
-            # First gather one observation from each backend. When several are
-            # still unmeasured, prefer the one with fewer active requests.
             unmeasured = [b for b in available if self.response_times.get(b) is None]
             if unmeasured:
                 minimum = min(self.active_conns.get(b, 0) for b in unmeasured)
                 tied = [b for b in unmeasured if self.active_conns.get(b, 0) == minimum]
                 return self._round_robin_from(tied)
 
-            # Response time is Gateway-observed end-to-end latency (EMA). Use
-            # active connections as a tie breaker so a fast node is not flooded.
             return min(
                 available,
                 key=lambda b: (
@@ -85,6 +82,28 @@ class LoadBalancer:
                     self.active_conns.get(b, 0),
                 ),
             )
+
+        if self.algorithm == "adaptive_ai":
+            # AI-Adaptive routing: routes traffic weighted by AI-allocated resources & EMA latency
+            weights = []
+            for b in available:
+                remote = (server_remote_metrics or {}).get(b, {})
+                metrics = remote.get("metrics") or {}
+                ai_alloc = metrics.get("ai_allocation") or {}
+                ram_alloc = float(ai_alloc.get("allocated_ram_gib", 1.0))
+                cpu_alloc = float(ai_alloc.get("allocated_cpu_cores", 1.0))
+                cap = max(0.2, ram_alloc * 0.4 + cpu_alloc * 0.6)
+
+                conns = self.active_conns.get(b, 0)
+                rt = self.response_times.get(b) or 0.05
+                score = cap / ((1.0 + conns * 0.5) * (1.0 + rt * 10.0))
+                weights.append(max(0.01, score))
+
+            total = sum(weights)
+            if total > 0:
+                normalized = [w / total for w in weights]
+                return self.rng.choices(available, weights=normalized, k=1)[0]
+            return self._round_robin_from(available)
 
         return self._round_robin_from(available)
 

@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-c
+  namespace: adaptive-orchestrator
+  labels:
+    app: backend-c
+    tier: large-performance
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend-c
+  template:
+    metadata:
+      labels:
+        app: backend-c
+        tier: large-performance
+    spec:
+      containers:
+      - name: backend-c
+        image: adaptive-orchestrator:latest
+        imagePullPolicy: IfNotPresent
+        command:
+        - python
+        - -m
+        - uvicorn
+        - backend_servers.server:app
+        - --host
+        - 0.0.0.0
+        - --port
+        - "8003"
+        workingDir: /app
+        env:
+        - name: SERVER_ID
+          value: "C"
+        - name: PORT
+          value: "8003"
+        - name: MAX_RAM_GIB
+          value: "8.0"
+        - name: MAX_CPU_CORES
+          value: "4.0"
+        - name: MAX_STORAGE_GIB
+          value: "40.0"
+        - name: ALLOCATED_RAM_GIB
+          value: "4.0"
+        - name: ALLOCATED_CPU_CORES
+          value: "2.0"
+        ports:
+        - containerPort: 8003
+          name: http
+        resources:
+          # Cloud Maximum Limit for Server C: 8 GiB RAM, 4 Cores CPU
+          limits:
+            cpu: "4000m"
+            memory: "8Gi"
+            ephemeral-storage: "40Gi"
+          # Baseline Requests
+          requests:
+            cpu: "1000m"
+            memory: "2048Mi"
+            ephemeral-storage: "10Gi"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8003
+          initialDelaySeconds: 3
+          periodSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8003
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: app-storage
+          mountPath: /data
+      volumes:
+      - name: app-storage
+        emptyDir:
+          sizeLimit: 40Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-c
+  namespace: adaptive-orchestrator
+spec:
+  selector:
+    app: backend-c
+  ports:
+  - port: 8003
+    targetPort: 8003
+    name: http

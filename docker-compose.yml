@@ -1,17 +1,82 @@
 services:
+  backend-a:
+    build: .
+    image: adaptive-orchestrator:latest
+    container_name: backend-a
+    command: python -m uvicorn backend_servers.server:app --host 0.0.0.0 --port 8001
+    ports:
+      - "8001:8001"
+    environment:
+      SERVER_ID: "A"
+      PORT: "8001"
+      MAX_RAM_GIB: "2.0"
+      MAX_CPU_CORES: "1.0"
+      MAX_STORAGE_GIB: "10.0"
+      ALLOCATED_RAM_GIB: "1.0"
+      ALLOCATED_CPU_CORES: "0.5"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2G
+
+  backend-b:
+    build: .
+    image: adaptive-orchestrator:latest
+    container_name: backend-b
+    command: python -m uvicorn backend_servers.server:app --host 0.0.0.0 --port 8002
+    ports:
+      - "8002:8002"
+    environment:
+      SERVER_ID: "B"
+      PORT: "8002"
+      MAX_RAM_GIB: "4.0"
+      MAX_CPU_CORES: "2.0"
+      MAX_STORAGE_GIB: "20.0"
+      ALLOCATED_RAM_GIB: "2.0"
+      ALLOCATED_CPU_CORES: "1.0"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+
+  backend-c:
+    build: .
+    image: adaptive-orchestrator:latest
+    container_name: backend-c
+    command: python -m uvicorn backend_servers.server:app --host 0.0.0.0 --port 8003
+    ports:
+      - "8003:8003"
+    environment:
+      SERVER_ID: "C"
+      PORT: "8003"
+      MAX_RAM_GIB: "8.0"
+      MAX_CPU_CORES: "4.0"
+      MAX_STORAGE_GIB: "40.0"
+      ALLOCATED_RAM_GIB: "4.0"
+      ALLOCATED_CPU_CORES: "2.0"
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+
   gateway:
-    image: python:3.12-slim
-    working_dir: /app
-    volumes:
-      - .:/app
+    build: .
+    image: adaptive-orchestrator:latest
+    container_name: gateway
+    command: python -m uvicorn gateway.app:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
     environment:
-      BACKEND_A_URL: http://host.docker.internal:8001
-      BACKEND_B_URL: http://host.docker.internal:8002
-      BACKEND_C_URL: http://host.docker.internal:8003
+      BACKEND_A_URL: http://backend-a:8001
+      BACKEND_B_URL: http://backend-b:8002
+      BACKEND_C_URL: http://backend-c:8003
       SELF_URL: http://gateway:8000
-      DEFAULT_BACKEND: A
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command: sh -c "pip install -q -r requirements.txt && uvicorn gateway.app:app --host 0.0.0.0 --port 8000"
+      DEFAULT_BACKEND: "A"
+      DEFAULT_ALGORITHM: "adaptive_ai"
+    depends_on:
+      - backend-a
+      - backend-b
+      - backend-c

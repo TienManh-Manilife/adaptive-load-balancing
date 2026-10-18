@@ -10,11 +10,21 @@ CONFIGS = [("A", 8001), ("B", 8002), ("C", 8003)]
 processes = []
 
 
+CLOUD_SPECS = {
+    "A": {"max_ram_gib": "2.0", "max_cpu_cores": "1.0", "max_storage_gib": "10.0"},
+    "B": {"max_ram_gib": "4.0", "max_cpu_cores": "2.0", "max_storage_gib": "20.0"},
+    "C": {"max_ram_gib": "8.0", "max_cpu_cores": "4.0", "max_storage_gib": "40.0"},
+}
+
+
 def start_backend(server_id: str, port: int):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
     env["SERVER_ID"] = server_id
     env["PORT"] = str(port)
+    specs = CLOUD_SPECS.get(server_id, {})
+    for k, v in specs.items():
+        env.setdefault(k.upper(), str(v))
     return subprocess.Popen(
         [
             sys.executable,

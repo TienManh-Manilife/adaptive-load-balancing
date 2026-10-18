@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orchestrator-config
+  namespace: adaptive-orchestrator
+data:
+  BACKEND_A_URL: "http://backend-a:8001"
+  BACKEND_B_URL: "http://backend-b:8002"
+  BACKEND_C_URL: "http://backend-c:8003"
+  SELF_URL: "http://gateway:8000"
+  DEFAULT_BACKEND: "A"
+  DEFAULT_ALGORITHM: "adaptive_ai"
+  AI_TARGET_P95_MS: "120.0"
+  AI_STRATEGY: "cost_latency_balance"

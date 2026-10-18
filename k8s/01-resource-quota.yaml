@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: cloud-cluster-quota
+  namespace: adaptive-orchestrator
+spec:
+  hard:
+    # Total namespace quota for 3 heterogeneous backends + gateway:
+    # Server A (2Gi) + Server B (4Gi) + Server C (8Gi) + Gateway (2Gi) = 16Gi RAM
+    # Server A (1) + Server B (2) + Server C (4) + Gateway (1) = 8 CPU Cores
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi
+    requests.ephemeral-storage: 50Gi
+    limits.ephemeral-storage: 100Gi
+    pods: "10"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: cloud-limit-range
+  namespace: adaptive-orchestrator
+spec:
+  limits:
+  - max:
+      cpu: "4"
+      memory: 8Gi
+    min:
+      cpu: "100m"
+      memory: 128Mi
+    default:
+      cpu: "500m"
+      memory: 1Gi
+    defaultRequest:
+      cpu: "250m"
+      memory: 512Mi
+    type: Container
