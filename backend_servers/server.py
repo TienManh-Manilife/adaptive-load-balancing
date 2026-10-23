@@ -13,11 +13,7 @@ PORT = int(os.getenv("PORT", "8001"))
 
 app = FastAPI(title=f"Backend Service - {SERVER_ID}")
 
-request_count = 0
-error_count = 0
 active_requests = 0
-total_processing_time = 0.0
-completed_count = 0
 
 process = psutil.Process(os.getpid())
 # Prime cpu_percent so later non-blocking reads are meaningful.
@@ -77,17 +73,14 @@ async def _run_workload(kind: str, payload_size: int) -> None:
 
 @app.post("/work")
 async def do_work(body: WorkRequest):
-    global request_count, error_count, active_requests, total_processing_time, completed_count
+    global active_requests
 
-    request_count += 1
     active_requests += 1
     started = time.perf_counter()
 
     try:
         await _run_workload(body.workload, body.payload_size)
         duration = time.perf_counter() - started
-        total_processing_time += duration
-        completed_count += 1
         return {
             "server_id": SERVER_ID,
             "workload": body.workload,
@@ -96,7 +89,6 @@ async def do_work(body: WorkRequest):
             "processing_time_sec": round(duration, 4),
         }
     except Exception as exc:
-        error_count += 1
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         active_requests = max(0, active_requests - 1)
@@ -104,34 +96,21 @@ async def do_work(body: WorkRequest):
 
 @app.get("/metrics")
 def get_metrics():
-    avg_processing_ms = (
-        total_processing_time / completed_count * 1000.0 if completed_count else 0.0
-    )
-
+    """Backend-local telemetry used by the Gateway's current metric set."""
     memory_info = process.memory_info()
     return {
         "server_id": SERVER_ID,
         "port": PORT,
-        "cpu_percent": round(process.cpu_percent(interval=None), 2),    # %CPU đang hoạt động
-        "ram_percent": round(process.memory_percent(), 3),              # % RAM so với tổng RAM hệ thống
-        "ram_mb": round(memory_info.rss / (1024 * 1024), 2),            # MB RAM process đang chiếu
-        "active_requests": active_requests,                             # Số lượng request đang được xử lý
-        "request_count": request_count,                                 # Tổng số request đã nhận
-        "completed_count": completed_count,                             # Tổng số request đã hoàn thành
-        "error_count": error_count,                                     # Tổng số request bị lỗi
-        "avg_processing_time_ms": round(avg_processing_ms, 2),          # Thời gian xử lý trung bình (ms)
+        "cpu_ba": round(process.cpu_percent(interval=None), 2),
+        "ram_ba_mb": round(memory_info.rss / (1024 * 1024), 2),
+        "arpb": active_requests,
     }
-
 
 @app.post("/reset")
 def reset_metrics():
-    global request_count, error_count, active_requests, total_processing_time, completed_count
+    global active_requests
     if active_requests:
         raise HTTPException(status_code=409, detail="Backend has active requests")
-    request_count = 0
-    completed_count = 0
-    error_count = 0
     active_requests = 0
-    total_processing_time = 0.0
     process.cpu_percent(interval=None)
     return {"reset": True, "server_id": SERVER_ID}

@@ -1,4 +1,4 @@
-# NGHIÊN CỨU VÀ XÂY DỰNG HỆ THỐNG TÍCH HỢP CÂN BẰNG TẢI VÀ ĐIỀU PHỐI TÀI NGUYÊN TỰ ĐỘNG CHO DỊCH VỤ WEB PHÂN TÁN
+# NGHIÊN CỨU KIẾN TRÚC TÍCH HỢP CÂN BẰNG TẢI TỰ THÍCH NGHI CHO DỊCH VỤ WEB PHÂN TÁN
 
 ## Thành viên
 
@@ -11,10 +11,46 @@ Nguyễn Minh Tú
 ## Mục tiêu chủ đề:
 
 ```
-Thiết kế một kiến trúc tự động cân bằng tải và điều phối tài nguyên tự động. Cụ thể hóa trường hợp cho một dịch vụ web phân tán.
+Thiết kế một kiến trúc tự động cân bằng tải tự thích nghi. Cụ thể hóa trường hợp cho một dịch vụ web phân tán.
 ```
 
-## Cấu trúc thư mục
+## Baselines:
+
+```
+1. Baseline nhóm thuật toán load balancing
+    - Round Robin (RR)
+    - Random (R)
+    - Least Connections (LC)
+    - Least Response Time (LRT)
+    - Weighted Round Robin (WRR) trọng số cố định
+2. Baseline công nghệ
+    - NginX
+    - HAProxy
+4. Phương pháp của nhóm:
+    - Adaptive Load Balancing
+```
+
+## Độ đo:
+
+**1. Năng lực xử lý**: Target RPS, Actual RPS, Throughput (RPS)
+**2. Chất lượng dịch vụ**: Average Latency (ms), P95 Latency (ms), P99 Latency (ms), Error Rate (%), SLA Pass (%)
+**3. Cân bằng tải**: RPS (each server), Active Requests (each server), Request Imbalance (%)
+**4. Tài nguyên**: CPU Utilization (all & each server) (%), RAM Usage (all & each server) (MiB)
+**5. Độ tin cậy thí nghiệm**: Sent, Failed, Skipped, Peak Pending
+
+## Kết quả
+
+#### Năng lực xử lý
+
+#### Chất lượng dịch vụ
+
+#### Cân bằng tải
+
+#### Tài nguyên
+
+#### Độ tin cậy thí nghiệm
+
+## Cấu trúc thư mục (Chưa cập nhật)
 
 ```text
 CVDHDCNTT/
@@ -56,7 +92,7 @@ CVDHDCNTT/
     └── scenarios.txt             # Cấu hình kịch bản benchmark
 ```
 
-## Chạy chương trình
+## Chạy chương trình (Chưa cập nhật)
 
 Đảm bảo đã cài thư viện từ requirements.txt
 
@@ -73,4 +109,4 @@ Bước 2: Tùy mục tiêu mà chạy tiếp:
     - Chạy bộ phân tích: python utils/parse_and_evaluate.py --input results/basic_routing_comparison.csv --output-dir results/evaluation_routing
 ```
 
-###### Last update: 16/10/2026
+###### Last update: 17/10/2026

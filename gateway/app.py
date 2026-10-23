@@ -41,6 +41,7 @@ SELF_URL = os.getenv("SELF_URL", "http://127.0.0.1:8000")
 DEFAULT_BACKEND = os.getenv("DEFAULT_BACKEND", "A").upper()
 
 WINDOW_SECONDS = 10
+SLA_LATENCY_MS = float(os.getenv("SLA_LATENCY_MS", "500"))
 MAX_EVENTS = 20_000
 HISTORY_POINTS = 120
 
@@ -98,6 +99,9 @@ load_state = {
 }
 
 
+adaptation_state = {"change_at": None, "failure_at": None, "last_at": None, "last_rt": None}
+
+
 class WorkRequest(BaseModel):
     payload_size: int = Field(default=100, ge=1, le=10000)
     workload: Literal["light", "medium", "heavy"] = "light"
@@ -120,40 +124,37 @@ LOAD_PRESETS = {
 
 
 def percentile(values, p: float) -> float:
+    """Nearest-rank percentile, returned in the same unit as values."""
     if not values:
         return 0.0
     vals = sorted(values)
-    idx = int(round((len(vals) - 1) * p))
-    return float(vals[max(0, min(idx, len(vals) - 1))])
-
-
-def _recent(events: Deque[dict], now: Optional[float] = None):
-    now = now or time.time()
-    cutoff = now - WINDOW_SECONDS
-    return [event for event in events if event["at"] >= cutoff]
+    rank = max(1, int(__import__("math").ceil(p * len(vals))))
+    return float(vals[min(rank - 1, len(vals) - 1)])
 
 
 def _event_metrics(events: Deque[dict], now: Optional[float] = None) -> dict:
+    """Experiment-wide metrics; latency statistics use successful requests only."""
     now = now or time.time()
-    recent = _recent(events, now)
-    latencies = [event["latency_ms"] for event in recent]
-    successes = sum(1 for event in recent if event["ok"])
-    errors = len(recent) - successes
-
-    if recent:
-        effective_span = min(WINDOW_SECONDS, max(1.0, now - recent[0]["at"]))
+    samples = list(events)
+    successful = [event for event in samples if event.get("ok") is True]
+    latencies = [float(event["latency_ms"]) for event in successful]
+    errors = sum(1 for event in samples if event.get("ok") is not True)
+    if load_state.get("started_at") is not None and load_state.get("duration_s", 0) > 0:
+        span = min(float(load_state["duration_s"]), max(1.0, now - float(load_state["started_at"])))
+    elif samples:
+        span = max(1.0, now - float(samples[0]["at"]))
     else:
-        effective_span = WINDOW_SECONDS
-
+        span = 1.0
+    evaluated = len(samples)
+    sla_pass = sum(1 for event in successful if float(event["latency_ms"]) <= SLA_LATENCY_MS)
     return {
-        "requests_in_window": len(recent), # Số request trong 10s qua
-        "rps": round(len(recent) / effective_span, 2), # Số request/giây
-        "throughput_rps": round(successes / effective_span, 2), # Số request thành công/giây
-        "avg_latency_ms": round(statistics.fmean(latencies), 2) if latencies else 0.0, # Độ trễ trung bình (ms)
-        "p50_latency_ms": round(percentile(latencies, 0.50), 2), # Độ trễ p50 (ms)
-        "p95_latency_ms": round(percentile(latencies, 0.95), 2), # Độ trễ p95 (ms)
-        "p99_latency_ms": round(percentile(latencies, 0.99), 2), # Độ trễ p99 (ms)
-        "error_rate": round(errors / len(recent), 4) if recent else 0.0, # Tỷ lệ lỗi trong 10s qua
+        "requests_evaluated": evaluated,
+        "tp": round(len(successful) / span, 3),
+        "l_avg": round(statistics.fmean(latencies), 2) if latencies else None,
+        "l_95": round(percentile(latencies, 0.95), 2) if latencies else None,
+        "l_99": round(percentile(latencies, 0.99), 2) if latencies else None,
+        "er": round(errors / evaluated * 100.0, 3) if evaluated else 0.0,
+        "spr": round(sla_pass / evaluated * 100.0, 3) if evaluated else 0.0,
     }
 
 
@@ -173,18 +174,13 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
     remote = server_remote_metrics[server_id]
     metrics = remote.get("metrics") if isinstance(remote.get("metrics"), dict) else {}
 
-    cpu = _extract_number(metrics, "cpu_percent", "cpu", "cpu_usage")
-    ram = _extract_number(metrics, "ram_percent", "memory_percent", "ram", "memory_usage")
-    ram_mb = _extract_number(metrics, "ram_mb", "memory_mb")
-    remote_active = _extract_number(metrics, "active_requests", "active")
-    processing_ms = _extract_number(
-        metrics,
-        "avg_processing_time_ms",
-        "processing_time_ms",
-    )
-    backend_request_count = _extract_number(metrics, "request_count", "requests")
-    backend_error_count = _extract_number(metrics, "error_count", "errors")
+    cpu = _extract_number(metrics, "cpu_ba", "cpu_percent", "cpu", "cpu_usage")
+    ram_mb = _extract_number(metrics, "ram_ba_mb", "ram_mb", "memory_mb")
+    remote_active = _extract_number(metrics, "arpb", "active_requests", "active")
 
+    routed_total = sum(item["requests"] for item in server_totals.values())
+    routed = server_totals[server_id]["requests"]
+    active_value = int(remote_active) if remote_active is not None else server_active_requests[server_id]
     return {
         "server_id": server_id,
         "url": BACKENDS[server_id],
@@ -193,13 +189,11 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
         "health": remote.get("health"),
         "health_error": remote.get("error"),
         **observed,
-        "active_requests": int(remote_active) if remote_active is not None else server_active_requests[server_id],
-        "cpu_percent": round(float(cpu), 1) if cpu is not None else None,
-        "ram_percent": round(float(ram), 2) if ram is not None else None,
-        "ram_mb": round(float(ram_mb), 2) if ram_mb is not None else None,
-        "avg_processing_time_ms": round(float(processing_ms), 2) if processing_ms is not None else None,
-        "backend_request_count": int(backend_request_count) if backend_request_count is not None else None,
-        "backend_error_count": int(backend_error_count) if backend_error_count is not None else None,
+        "rspb": round(routed / routed_total * 100.0, 2) if routed_total else 0.0,
+        "arpb": active_value,
+        "active_requests": active_value,
+        "cpu_ba": round(float(cpu), 1) if cpu is not None else None,
+        "ram_ba": round(float(ram_mb), 2) if ram_mb is not None else None,
         "totals": dict(server_totals[server_id]),
         "backend_metrics": metrics,
     }
@@ -208,16 +202,35 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
 def metrics_snapshot(include_history: bool = True) -> Dict:
     now = time.time()
     global_metrics = _event_metrics(request_events, now)
+    n_success = successful_requests
+    n_failed = failed_requests
+    n_completed = n_success + n_failed
+    n_unresolved = max(0, active_requests)
+    n_sent = total_requests
+    n_planned = int(round(load_state.get("target_rps", 0.0) * load_state.get("duration_s", 0.0)))
+    n_generated = int(load_state.get("generated", 0))
+    n_skipped = (
+        max(0, n_planned - n_generated)
+        if load_state.get("preset") and not load_state.get("running")
+        else 0
+    )
+    active_values = [server_active_requests[sid] for sid in BACKENDS]
+    mean_active = statistics.fmean(active_values) if active_values else 0.0
+    li = (statistics.pstdev(active_values) / mean_active) if mean_active > 0 else None
     snapshot = {
         "timestamp": now,
-        "window_seconds": WINDOW_SECONDS,
+        "sla_latency_ms": SLA_LATENCY_MS,
         **global_metrics,
+        "li": round(li, 4) if li is not None else None,
+        "at_seconds": adaptation_state.get("last_at"),
+        "rt_seconds": adaptation_state.get("last_rt"),
         "active_requests": active_requests,
         "totals": {
-            "requests": total_requests, # Tổng số request đã nhận
-            "successful": successful_requests, # Tổng số request thành công
-            "failed": failed_requests, # Tổng số request thất bại
-            "uptime_s": round(now - started_at, 1), # Tổng thời gian hoạt động của gateway (s)
+            "n_sent": n_sent, "n_success": n_success, "n_failed": n_failed,
+            "n_completed": n_completed, "n_unresolved": n_unresolved,
+            "n_skipped": n_skipped, "requests": n_sent,
+            "successful": n_success, "failed": n_failed,
+            "uptime_s": round(now - started_at, 1),
         },
         "load": dict(load_state),
         "routing": lb.snapshot(),
@@ -225,17 +238,13 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         "policy_events": list(policy_events),
         "actions": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
         "action_events": list(action_events),
-        "servers": {
-            server_id: server_snapshot(server_id, now)
-            for server_id in BACKENDS
-        },
+        "servers": {server_id: server_snapshot(server_id, now) for server_id in BACKENDS},
     }
     if include_history:
         snapshot["history"] = list(metric_history)
     return snapshot
 
 
-# ---------------------------------------------------------------------------
 # Routing integration point for Person 3
 # ---------------------------------------------------------------------------
 def select_backend() -> str:
@@ -244,6 +253,9 @@ def select_backend() -> str:
         policy.observe(lb.active_conns)
         if policy.decisions != previous_samples:
             policy_events.append({"at": time.time(), **dict(policy.last_decision)})
+            if policy.last_decision.get("action") == "switch" and adaptation_state.get("change_at") is not None:
+                adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
+                adaptation_state["change_at"] = None
         lb.set_algorithm(policy.current_algorithm)
     return lb.select(server_remote_metrics)
 
@@ -389,10 +401,17 @@ async def _poll_backend(server_id: str, client: httpx.AsyncClient):
         health_response = await client.get(f"{base_url}/health", timeout=1.5)
         health_response.raise_for_status()
         record["health"] = health_response.json()
+        was_online = bool(record.get("online"))
         record["online"] = True
         record["error"] = None
+        if not was_online and adaptation_state.get("failure_at") is not None:
+            adaptation_state["last_rt"] = round(time.time() - adaptation_state["failure_at"], 3)
+            adaptation_state["failure_at"] = None
     except Exception as exc:
+        was_online = bool(record.get("online"))
         record["online"] = False
+        if was_online:
+            adaptation_state["failure_at"] = time.time()
         record["health"] = None
         record["metrics"] = None
         record["error"] = str(exc)
@@ -434,11 +453,10 @@ async def startup_tasks():
                 snap = metrics_snapshot(include_history=False)
                 metric_history.append({
                     "t": snap["timestamp"],
-                    "rps": snap["rps"],
-                    "throughput": snap["throughput_rps"],
-                    "p95": snap["p95_latency_ms"],
-                    "avg": snap["avg_latency_ms"],
-                    "error_rate": snap["error_rate"],
+                    "throughput": snap["tp"],
+                    "p95": snap["l_95"] or 0,
+                    "avg": snap["l_avg"] or 0,
+                    "er": snap["er"],
                 })
                 await asyncio.sleep(1)
 
@@ -476,24 +494,27 @@ def metrics_json():
 async def work(body: WorkRequest):
     global active_requests, total_requests, successful_requests, failed_requests
 
-    server_id = select_backend()
-    if server_id not in BACKENDS:
-        raise HTTPException(status_code=503, detail="No healthy backend available")
-    if not server_remote_metrics[server_id]["online"]:
-        raise HTTPException(status_code=503, detail=f"Backend {server_id} is offline")
+    started = time.perf_counter()
+    total_requests += 1
+    active_requests += 1
+    server_id = None
+    ok = False
     selected_algorithm = lb.algorithm
     selected_strategy = lb.last_strategy
     selected_policy_action = dict(policy.last_decision)
-
-    started = time.perf_counter()
-    lb.record_start(server_id)
-    active_requests += 1
-    server_active_requests[server_id] += 1
-    total_requests += 1
-    server_totals[server_id]["requests"] += 1
-    ok = False
-    result = None
+    lb_started = False
     try:
+        server_id = select_backend()
+        if server_id not in BACKENDS or not server_remote_metrics[server_id]["online"]:
+            raise HTTPException(status_code=503, detail="No healthy backend available")
+        selected_algorithm = lb.algorithm
+        selected_strategy = lb.last_strategy
+        selected_policy_action = dict(policy.last_decision)
+        lb.record_start(server_id)
+        lb_started = True
+        server_active_requests[server_id] += 1
+        server_totals[server_id]["requests"] += 1
+
         client = backend_client
         if client is None:
             raise HTTPException(status_code=503, detail="Gateway client not started")
@@ -502,33 +523,44 @@ async def work(body: WorkRequest):
             raise HTTPException(status_code=response.status_code, detail=response.text)
         data = response.json()
         ok = True
-        result = {**data, "server_id": server_id, "routing_algorithm": selected_algorithm,
-                  "routing_strategy": selected_strategy,
-                  "policy_action": selected_policy_action,
-                  "total_latency_ms": round((time.perf_counter() - started) * 1000, 2)}
-        return result
+        return {
+            **data,
+            "server_id": server_id,
+            "routing_algorithm": selected_algorithm,
+            "routing_strategy": selected_strategy,
+            "policy_action": selected_policy_action,
+            "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=503, detail=f"Backend {server_id} unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"Backend unavailable: {exc}") from exc
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="Invalid backend response") from exc
     finally:
         elapsed = time.perf_counter() - started
-        event = {"at": time.time(), "latency_ms": elapsed * 1000.0,
-                 "ok": ok, "server_id": server_id,
-                 "routing_algorithm": selected_algorithm,
-                 "routing_strategy": selected_strategy,
-                 "policy_action": selected_policy_action}
+        event = {
+            "at": time.time(),
+            "latency_ms": elapsed * 1000.0,
+            "ok": ok,
+            "server_id": server_id,
+            "routing_algorithm": selected_algorithm,
+            "routing_strategy": selected_strategy,
+            "policy_action": selected_policy_action,
+        }
         request_events.append(event)
-        server_events[server_id].append(event)
+        if server_id in server_events:
+            server_events[server_id].append(event)
         if ok:
             successful_requests += 1
-            server_totals[server_id]["successful"] += 1
+            if server_id in server_totals:
+                server_totals[server_id]["successful"] += 1
         else:
             failed_requests += 1
-            server_totals[server_id]["failed"] += 1
-        lb.record_finish(server_id, elapsed)
+            if server_id in server_totals:
+                server_totals[server_id]["failed"] += 1
+        if lb_started:
+            lb.record_finish(server_id, elapsed)
+            server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
         active_requests = max(0, active_requests - 1)
-        server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
 
 
 async def _fire_one(client: httpx.AsyncClient, payload_size: int, workload: str):
@@ -639,6 +671,9 @@ async def start_experiment(body: ExperimentRequest):
     global load_task
     config = _resolve_experiment(body)
     await _cancel_load_task()
+    if policy.enabled:
+        adaptation_state["change_at"] = time.time()
+        adaptation_state["last_at"] = None
     load_task = asyncio.create_task(_load_runner(config))
     return {"started": True, **config}
 
@@ -695,6 +730,7 @@ async def reset_experiment():
         server_active_requests[server_id] = 0
         server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
     lb.reset_stats()
+    adaptation_state.update({"change_at": None, "failure_at": None, "last_at": None, "last_rt": None})
     policy.set_enabled(False)
     policy.current_algorithm = "round_robin"
 

@@ -9,5 +9,11 @@ __pycache__/
 *.pyc
 
 reports/
-task.txt
+task.md
 test.py
+z.html
+
+reports/
+
+papers/
+test.txt
