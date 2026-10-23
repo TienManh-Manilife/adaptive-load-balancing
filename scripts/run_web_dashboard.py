@@ -25,7 +25,6 @@ print(f"        A: {env['BACKEND_A_URL']}")
 print(f"        B: {env['BACKEND_B_URL']}")
 print(f"        C: {env['BACKEND_C_URL']}")
 print(f"Dashboard: http://127.0.0.1:8000")
-print("Press Ctrl+C to stop.\n")
 
 try:
     webbrowser.open("http://127.0.0.1:8000")
