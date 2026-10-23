@@ -1,717 +1,446 @@
-# =========================================================
-# SCENARIOS CONFIGURATION
-# =========================================================
-# File này mô tả các kịch bản benchmark của toàn hệ thống.
-#
-# Mỗi scenario chỉ chọn KIẾN TRÚC, không chọn thuật toán routing.
-#
-# 4 kiến trúc:
-# 1. basic
-#    - Baseline thuần của nhóm.
-#    - Khi chạy architecture=basic, Benchmark Runner chạy lần lượt:
-#      round_robin, random, least_connections, least_response_time, weighted_round_robin, adaptive_rr_lcs, hybrid_rr_lcs.
-#    - Scenario KHÔNG cần khai báo algorithm.
-#
-# 2. ai
-#    - Kiến trúc AI do nhóm xây dựng.
-#    - AI tự quyết định hành vi/routing theo trạng thái hệ thống.
-#
-# 3. nginx
-#    - Kiến trúc sử dụng Nginx làm reverse proxy/load balancer.
-#
-# 4. haproxy
-#    - Kiến trúc sử dụng HAProxy làm load balancer.
-#
-# QUY ƯỚC QUAN TRỌNG:
-# - Với Basic, Runner chạy 5 baseline cố định, 1 heuristic chuyển RR/LCS và 1 biến thể chia tải RR/LCS 50/50.
-# - Với AI/Nginx/HAProxy, cách routing được cấu hình bên trong
-#   implementation của từng kiến trúc, không ghi trong scenario.
-# - Output benchmark phải ghi lại architecture thực tế.
-# - Với Basic, output nên ghi thêm architecture_variant:
-#       basic_round_robin
-#       basic_random
-#       basic_least_connections
-#       basic_least_response_time
-#       basic_weighted_round_robin
-#       basic_adaptive_rr_lcs
-#       basic_hybrid_rr_lcs
-#   để Analyzer phân biệt các biến thể.
-# =========================================================
+# Load-balancer benchmark matrix. Order is intentionally strict.
+# Baselines: RR -> R -> LC -> LRT -> WRR -> NginX -> HAProxy -> ALB-MTT
+# For each baseline: Low -> Medium -> High -> Burst -> Ramp-up
+# Fixed 3-backend topology. No autoscaling is performed by this benchmark.
+
+# Global defaults
+warmup=5
+duration=30
+repeat=3
+cooldown=3
+seed=42
+sla_p95_limit_ms=300
+sla_error_limit_pct=1
+payload_size=100
 
 
-# =========================================================
-# GLOBAL DEFAULTS
-# =========================================================
-warmup=5            # Khởi động trước khi bắt đầu đo, không ghi kết quả trong khoảng này
-duration=30         # Thời gian đo mặc định của mỗi lần chạy, đơn vị giây
-repeat=3            # Mỗi kịch bản lặp lại số lần như này
-cooldown=3          # Thời gian giãn cách giữa hai lần chạy, đơn vị giây
-seed=42             # Seed mặc định để hỗ trợ tái lập thí nghiệm
-sla_p95_limit_ms=300 # SLA mặc định: P95 latency tối đa (ms)
-sla_error_limit_pct=1 # SLA mặc định: error rate tối đa (%)
-
-
-# =========================================================
-# STEADY LOAD
-# Mục tiêu:
-# - Đánh giá hiệu năng khi tải giữ cố định.
-# - So sánh trực tiếp 4 kiến trúc.
-# - So sánh Light / Medium / Heavy.
-# =========================================================
-
-
-# ---------------------------------------------------------
-# BASIC - LIGHT
-# ---------------------------------------------------------
-
-# SCENARIO 001
+# RR
 [scenario]
-id=steady_basic_light_10
+id=rr_low
+baseline=RR
 architecture=basic
-workload=light
+workload=Low
+backend_workload=light
 pattern=steady
 rps=10
 
-# SCENARIO 002
 [scenario]
-id=steady_basic_light_30
+id=rr_medium
+baseline=RR
 architecture=basic
-workload=light
+workload=Medium
+backend_workload=medium
 pattern=steady
 rps=30
 
-# SCENARIO 003
 [scenario]
-id=steady_basic_light_60
+id=rr_high
+baseline=RR
 architecture=basic
-workload=light
+workload=High
+backend_workload=heavy
 pattern=steady
 rps=60
 
-# SCENARIO 004
 [scenario]
-id=steady_basic_light_100
+id=rr_burst
+baseline=RR
 architecture=basic
-workload=light
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# BASIC - MEDIUM
-# ---------------------------------------------------------
-
-# SCENARIO 005
-[scenario]
-id=steady_basic_medium_10
-architecture=basic
-workload=medium
-pattern=steady
-rps=10
-
-# SCENARIO 006
-[scenario]
-id=steady_basic_medium_30
-architecture=basic
-workload=medium
-pattern=steady
-rps=30
-
-# SCENARIO 007
-[scenario]
-id=steady_basic_medium_60
-architecture=basic
-workload=medium
-pattern=steady
-rps=60
-
-# SCENARIO 008
-[scenario]
-id=steady_basic_medium_100
-architecture=basic
-workload=medium
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# BASIC - HEAVY
-# ---------------------------------------------------------
-
-# SCENARIO 009
-[scenario]
-id=steady_basic_heavy_10
-architecture=basic
-workload=heavy
-pattern=steady
-rps=10
-
-# SCENARIO 010
-[scenario]
-id=steady_basic_heavy_30
-architecture=basic
-workload=heavy
-pattern=steady
-rps=30
-
-# SCENARIO 011
-[scenario]
-id=steady_basic_heavy_60
-architecture=basic
-workload=heavy
-pattern=steady
-rps=60
-
-# SCENARIO 012
-[scenario]
-id=steady_basic_heavy_100
-architecture=basic
-workload=heavy
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# AI - LIGHT
-# ---------------------------------------------------------
-
-# SCENARIO 013
-[scenario]
-id=steady_ai_light_10
-architecture=ai
-workload=light
-pattern=steady
-rps=10
-
-# SCENARIO 014
-[scenario]
-id=steady_ai_light_30
-architecture=ai
-workload=light
-pattern=steady
-rps=30
-
-# SCENARIO 015
-[scenario]
-id=steady_ai_light_60
-architecture=ai
-workload=light
-pattern=steady
-rps=60
-
-# SCENARIO 016
-[scenario]
-id=steady_ai_light_100
-architecture=ai
-workload=light
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# AI - MEDIUM
-# ---------------------------------------------------------
-
-# SCENARIO 017
-[scenario]
-id=steady_ai_medium_10
-architecture=ai
-workload=medium
-pattern=steady
-rps=10
-
-# SCENARIO 018
-[scenario]
-id=steady_ai_medium_30
-architecture=ai
-workload=medium
-pattern=steady
-rps=30
-
-# SCENARIO 019
-[scenario]
-id=steady_ai_medium_60
-architecture=ai
-workload=medium
-pattern=steady
-rps=60
-
-# SCENARIO 020
-[scenario]
-id=steady_ai_medium_100
-architecture=ai
-workload=medium
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# AI - HEAVY
-# ---------------------------------------------------------
-
-# SCENARIO 021
-[scenario]
-id=steady_ai_heavy_10
-architecture=ai
-workload=heavy
-pattern=steady
-rps=10
-
-# SCENARIO 022
-[scenario]
-id=steady_ai_heavy_30
-architecture=ai
-workload=heavy
-pattern=steady
-rps=30
-
-# SCENARIO 023
-[scenario]
-id=steady_ai_heavy_60
-architecture=ai
-workload=heavy
-pattern=steady
-rps=60
-
-# SCENARIO 024
-[scenario]
-id=steady_ai_heavy_100
-architecture=ai
-workload=heavy
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# NGINX - LIGHT
-# ---------------------------------------------------------
-
-# SCENARIO 025
-[scenario]
-id=steady_nginx_light_10
-architecture=nginx
-workload=light
-pattern=steady
-rps=10
-
-# SCENARIO 026
-[scenario]
-id=steady_nginx_light_30
-architecture=nginx
-workload=light
-pattern=steady
-rps=30
-
-# SCENARIO 027
-[scenario]
-id=steady_nginx_light_60
-architecture=nginx
-workload=light
-pattern=steady
-rps=60
-
-# SCENARIO 028
-[scenario]
-id=steady_nginx_light_100
-architecture=nginx
-workload=light
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# NGINX - MEDIUM
-# ---------------------------------------------------------
-
-# SCENARIO 029
-[scenario]
-id=steady_nginx_medium_10
-architecture=nginx
-workload=medium
-pattern=steady
-rps=10
-
-# SCENARIO 030
-[scenario]
-id=steady_nginx_medium_30
-architecture=nginx
-workload=medium
-pattern=steady
-rps=30
-
-# SCENARIO 031
-[scenario]
-id=steady_nginx_medium_60
-architecture=nginx
-workload=medium
-pattern=steady
-rps=60
-
-# SCENARIO 032
-[scenario]
-id=steady_nginx_medium_100
-architecture=nginx
-workload=medium
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# NGINX - HEAVY
-# ---------------------------------------------------------
-
-# SCENARIO 033
-[scenario]
-id=steady_nginx_heavy_10
-architecture=nginx
-workload=heavy
-pattern=steady
-rps=10
-
-# SCENARIO 034
-[scenario]
-id=steady_nginx_heavy_30
-architecture=nginx
-workload=heavy
-pattern=steady
-rps=30
-
-# SCENARIO 035
-[scenario]
-id=steady_nginx_heavy_60
-architecture=nginx
-workload=heavy
-pattern=steady
-rps=60
-
-# SCENARIO 036
-[scenario]
-id=steady_nginx_heavy_100
-architecture=nginx
-workload=heavy
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# HAPROXY - LIGHT
-# ---------------------------------------------------------
-
-# SCENARIO 037
-[scenario]
-id=steady_haproxy_light_10
-architecture=haproxy
-workload=light
-pattern=steady
-rps=10
-
-# SCENARIO 038
-[scenario]
-id=steady_haproxy_light_30
-architecture=haproxy
-workload=light
-pattern=steady
-rps=30
-
-# SCENARIO 039
-[scenario]
-id=steady_haproxy_light_60
-architecture=haproxy
-workload=light
-pattern=steady
-rps=60
-
-# SCENARIO 040
-[scenario]
-id=steady_haproxy_light_100
-architecture=haproxy
-workload=light
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# HAPROXY - MEDIUM
-# ---------------------------------------------------------
-
-# SCENARIO 041
-[scenario]
-id=steady_haproxy_medium_10
-architecture=haproxy
-workload=medium
-pattern=steady
-rps=10
-
-# SCENARIO 042
-[scenario]
-id=steady_haproxy_medium_30
-architecture=haproxy
-workload=medium
-pattern=steady
-rps=30
-
-# SCENARIO 043
-[scenario]
-id=steady_haproxy_medium_60
-architecture=haproxy
-workload=medium
-pattern=steady
-rps=60
-
-# SCENARIO 044
-[scenario]
-id=steady_haproxy_medium_100
-architecture=haproxy
-workload=medium
-pattern=steady
-rps=100
-
-
-# ---------------------------------------------------------
-# HAPROXY - HEAVY
-# ---------------------------------------------------------
-
-# SCENARIO 045
-[scenario]
-id=steady_haproxy_heavy_10
-architecture=haproxy
-workload=heavy
-pattern=steady
-rps=10
-
-# SCENARIO 046
-[scenario]
-id=steady_haproxy_heavy_30
-architecture=haproxy
-workload=heavy
-pattern=steady
-rps=30
-
-# SCENARIO 047
-[scenario]
-id=steady_haproxy_heavy_60
-architecture=haproxy
-workload=heavy
-pattern=steady
-rps=60
-
-# SCENARIO 048
-[scenario]
-id=steady_haproxy_heavy_100
-architecture=haproxy
-workload=heavy
-pattern=steady
-rps=100
-
-
-# =========================================================
-# RAMP LOAD
-# Mục tiêu:
-# - Tăng tải dần để tìm vùng bắt đầu quá tải.
-# - Có thể dùng xác định Maximum Sustainable RPS.
-#
-# Runner thực hiện:
-# rps_start -> rps_start+rps_step -> ... -> rps_end
-# Mỗi mức giữ trong step_duration giây.
-# =========================================================
-
-# SCENARIO 049
-[scenario]
-id=ramp_basic_medium
-architecture=basic
-workload=medium
-pattern=ramp
-rps_start=5
-rps_end=150
-rps_step=5
-step_duration=10
-
-# SCENARIO 050
-[scenario]
-id=ramp_ai_medium
-architecture=ai
-workload=medium
-pattern=ramp
-rps_start=5
-rps_end=150
-rps_step=5
-step_duration=10
-
-# SCENARIO 051
-[scenario]
-id=ramp_nginx_medium
-architecture=nginx
-workload=medium
-pattern=ramp
-rps_start=5
-rps_end=150
-rps_step=5
-step_duration=10
-
-# SCENARIO 052
-[scenario]
-id=ramp_haproxy_medium
-architecture=haproxy
-workload=medium
-pattern=ramp
-rps_start=5
-rps_end=150
-rps_step=5
-step_duration=10
-
-
-# =========================================================
-# BURST LOAD
-# Mục tiêu:
-# - Kiểm tra phản ứng khi traffic tăng đột ngột.
-# - Quan sát P95/P99 spike, error spike và khả năng hồi phục.
-#
-# Luồng:
-# base_rps -> burst_rps -> base_rps
-# =========================================================
-
-# SCENARIO 053
-[scenario]
-id=burst_basic_medium
-architecture=basic
-workload=medium
+workload=Burst
+backend_workload=medium
 pattern=burst
 base_rps=10
+base_duration=10
 burst_rps=100
-base_duration=20
 burst_duration=10
-recovery_duration=20
+recovery_duration=10
 
-# SCENARIO 054
 [scenario]
-id=burst_ai_medium
-architecture=ai
-workload=medium
-pattern=burst
-base_rps=10
-burst_rps=100
-base_duration=20
-burst_duration=10
-recovery_duration=20
-
-# SCENARIO 055
-[scenario]
-id=burst_nginx_medium
-architecture=nginx
-workload=medium
-pattern=burst
-base_rps=10
-burst_rps=100
-base_duration=20
-burst_duration=10
-recovery_duration=20
-
-# SCENARIO 056
-[scenario]
-id=burst_haproxy_medium
-architecture=haproxy
-workload=medium
-pattern=burst
-base_rps=10
-burst_rps=100
-base_duration=20
-burst_duration=10
-recovery_duration=20
-
-
-# =========================================================
-# WAVE LOAD
-# Mục tiêu:
-# - Mô phỏng traffic tăng/giảm theo thời gian.
-# - Đặc biệt quan trọng để đánh giá kiến trúc AI.
-#
-# Mỗi giá trị trong rps_values giữ trong step_duration giây.
-# =========================================================
-
-# SCENARIO 057
-[scenario]
-id=wave_basic_medium
+id=rr_ramp_up
+baseline=RR
 architecture=basic
-workload=medium
-pattern=wave
-rps_values=10,20,40,60,100,60,40,20,10
-step_duration=10
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
 
-# SCENARIO 058
+
+# R
 [scenario]
-id=wave_ai_medium
-architecture=ai
-workload=medium
-pattern=wave
-rps_values=10,20,40,60,100,60,40,20,10
-step_duration=10
-
-# SCENARIO 059
-[scenario]
-id=wave_nginx_medium
-architecture=nginx
-workload=medium
-pattern=wave
-rps_values=10,20,40,60,100,60,40,20,10
-step_duration=10
-
-# SCENARIO 060
-[scenario]
-id=wave_haproxy_medium
-architecture=haproxy
-workload=medium
-pattern=wave
-rps_values=10,20,40,60,100,60,40,20,10
-step_duration=10
-
-
-# =========================================================
-# HEAVY STRESS TEST
-# Mục tiêu:
-# - Ép hệ thống vào vùng tải cao.
-# - Quan sát throughput saturation, latency và error rate.
-#
-# Các scenario này override duration mặc định.
-# =========================================================
-
-# SCENARIO 061
-[scenario]
-id=stress_basic_heavy_150
+id=r_low
+baseline=R
 architecture=basic
-workload=heavy
+workload=Low
+backend_workload=light
 pattern=steady
-rps=150
-duration=60
+rps=10
 
-# SCENARIO 062
 [scenario]
-id=stress_ai_heavy_150
-architecture=ai
-workload=heavy
+id=r_medium
+baseline=R
+architecture=basic
+workload=Medium
+backend_workload=medium
 pattern=steady
-rps=150
-duration=60
+rps=30
 
-# SCENARIO 063
 [scenario]
-id=stress_nginx_heavy_150
+id=r_high
+baseline=R
+architecture=basic
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=r_burst
+baseline=R
+architecture=basic
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=r_ramp_up
+baseline=R
+architecture=basic
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
+
+
+# LC
+[scenario]
+id=lc_low
+baseline=LC
+architecture=basic
+workload=Low
+backend_workload=light
+pattern=steady
+rps=10
+
+[scenario]
+id=lc_medium
+baseline=LC
+architecture=basic
+workload=Medium
+backend_workload=medium
+pattern=steady
+rps=30
+
+[scenario]
+id=lc_high
+baseline=LC
+architecture=basic
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=lc_burst
+baseline=LC
+architecture=basic
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=lc_ramp_up
+baseline=LC
+architecture=basic
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
+
+
+# LRT
+[scenario]
+id=lrt_low
+baseline=LRT
+architecture=basic
+workload=Low
+backend_workload=light
+pattern=steady
+rps=10
+
+[scenario]
+id=lrt_medium
+baseline=LRT
+architecture=basic
+workload=Medium
+backend_workload=medium
+pattern=steady
+rps=30
+
+[scenario]
+id=lrt_high
+baseline=LRT
+architecture=basic
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=lrt_burst
+baseline=LRT
+architecture=basic
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=lrt_ramp_up
+baseline=LRT
+architecture=basic
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
+
+
+# WRR
+[scenario]
+id=wrr_low
+baseline=WRR
+architecture=basic
+workload=Low
+backend_workload=light
+pattern=steady
+rps=10
+
+[scenario]
+id=wrr_medium
+baseline=WRR
+architecture=basic
+workload=Medium
+backend_workload=medium
+pattern=steady
+rps=30
+
+[scenario]
+id=wrr_high
+baseline=WRR
+architecture=basic
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=wrr_burst
+baseline=WRR
+architecture=basic
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=wrr_ramp_up
+baseline=WRR
+architecture=basic
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
+
+
+# NginX
+[scenario]
+id=nginx_low
+baseline=NginX
 architecture=nginx
-workload=heavy
+workload=Low
+backend_workload=light
 pattern=steady
-rps=150
-duration=60
+rps=10
 
-# SCENARIO 064
 [scenario]
-id=stress_haproxy_heavy_150
-architecture=haproxy
-workload=heavy
+id=nginx_medium
+baseline=NginX
+architecture=nginx
+workload=Medium
+backend_workload=medium
 pattern=steady
-rps=150
-duration=60
+rps=30
+
+[scenario]
+id=nginx_high
+baseline=NginX
+architecture=nginx
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=nginx_burst
+baseline=NginX
+architecture=nginx
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=nginx_ramp_up
+baseline=NginX
+architecture=nginx
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
 
 
+# HAProxy
+[scenario]
+id=haproxy_low
+baseline=HAProxy
+architecture=haproxy
+workload=Low
+backend_workload=light
+pattern=steady
+rps=10
 
-# =========================================================
-# END OF SCENARIOS
-# =========================================================
+[scenario]
+id=haproxy_medium
+baseline=HAProxy
+architecture=haproxy
+workload=Medium
+backend_workload=medium
+pattern=steady
+rps=30
+
+[scenario]
+id=haproxy_high
+baseline=HAProxy
+architecture=haproxy
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=haproxy_burst
+baseline=HAProxy
+architecture=haproxy
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=haproxy_ramp_up
+baseline=HAProxy
+architecture=haproxy
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5
+
+
+# ALB-MTT
+[scenario]
+id=alb_mtt_low
+baseline=ALB-MTT
+architecture=basic
+workload=Low
+backend_workload=light
+pattern=steady
+rps=10
+
+[scenario]
+id=alb_mtt_medium
+baseline=ALB-MTT
+architecture=basic
+workload=Medium
+backend_workload=medium
+pattern=steady
+rps=30
+
+[scenario]
+id=alb_mtt_high
+baseline=ALB-MTT
+architecture=basic
+workload=High
+backend_workload=heavy
+pattern=steady
+rps=60
+
+[scenario]
+id=alb_mtt_burst
+baseline=ALB-MTT
+architecture=basic
+workload=Burst
+backend_workload=medium
+pattern=burst
+base_rps=10
+base_duration=10
+burst_rps=100
+burst_duration=10
+recovery_duration=10
+
+[scenario]
+id=alb_mtt_ramp_up
+baseline=ALB-MTT
+architecture=basic
+workload=Ramp-up
+backend_workload=medium
+pattern=ramp
+rps_start=10
+rps_end=100
+rps_step=10
+step_duration=5

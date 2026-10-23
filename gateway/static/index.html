@@ -415,18 +415,64 @@
       <div class="section card">
         <div class="row">
           <h2>Hiệu năng và độ tin cậy</h2>
-          <span class="small">Experiment totals · SLA latency ≤ <span id="slaThreshold">500</span> ms</span>
+          <span class="small"
+            >Experiment totals · SLA latency ≤
+            <span id="slaThreshold">500</span> ms</span
+          >
         </div>
         <div class="global-grid">
-          <div class="metric"><div class="label">TP · Successful req/s</div><div class="value"><span id="throughput">0</span> <span class="unit">req/s</span></div></div>
-          <div class="metric"><div class="label">L_avg · Successful</div><div class="value"><span id="avg">N/A</span> <span class="unit">ms</span></div></div>
-          <div class="metric"><div class="label">L_95</div><div class="value"><span id="p95">N/A</span> <span class="unit">ms</span></div></div>
-          <div class="metric"><div class="label">L_99</div><div class="value"><span id="p99">N/A</span> <span class="unit">ms</span></div></div>
-          <div class="metric"><div class="label">ER</div><div class="value"><span id="error">0</span><span class="unit">%</span></div></div>
-          <div class="metric"><div class="label">SLA Pass Rate</div><div class="value"><span id="spr">0</span><span class="unit">%</span></div></div>
-          <div class="metric"><div class="label">LI · Load Imbalance</div><div class="value"><span id="li">N/A</span></div></div>
-          <div class="metric"><div class="label">AT · Adaptation Time</div><div class="value"><span id="at">N/A</span> <span class="unit">s</span></div></div>
-          <div class="metric"><div class="label">RT · Recovery Time</div><div class="value"><span id="rt">N/A</span> <span class="unit">s</span></div></div>
+          <div class="metric">
+            <div class="label">TP · Successful req/s</div>
+            <div class="value">
+              <span id="throughput">0</span> <span class="unit">req/s</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">L_avg · Successful</div>
+            <div class="value">
+              <span id="avg">N/A</span> <span class="unit">ms</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">L_95</div>
+            <div class="value">
+              <span id="p95">N/A</span> <span class="unit">ms</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">L_99</div>
+            <div class="value">
+              <span id="p99">N/A</span> <span class="unit">ms</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">ER</div>
+            <div class="value">
+              <span id="error">0</span><span class="unit">%</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">SLA Pass Rate</div>
+            <div class="value">
+              <span id="spr">0</span><span class="unit">%</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">LI · Load Imbalance</div>
+            <div class="value"><span id="li">N/A</span></div>
+          </div>
+          <div class="metric">
+            <div class="label">AT · Adaptation Time</div>
+            <div class="value">
+              <span id="at">N/A</span> <span class="unit">s</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="label">RT · Recovery Time</div>
+            <div class="value">
+              <span id="rt">N/A</span> <span class="unit">s</span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -450,7 +496,8 @@
         </div>
         <div class="card">
           <div class="row">
-            <b>Latency</b><span class="small">L_95 / L_avg successful (ms)</span>
+            <b>Latency</b
+            ><span class="small">L_95 / L_avg successful (ms)</span>
           </div>
           <canvas id="latencyChart"></canvas>
         </div>
@@ -494,16 +541,42 @@
         </div>
         <div class="card">
           <b>Độ tin cậy thí nghiệm</b>
-          <table><tbody>
-            <tr><th>N_sent</th><td id="nSent">0</td></tr>
-            <tr><th>N_success</th><td id="successful">0</td></tr>
-            <tr><th>N_failed</th><td id="failed">0</td></tr>
-            <tr><th>N_completed</th><td id="nCompleted">0</td></tr>
-            <tr><th>N_unresolved</th><td id="nUnresolved">0</td></tr>
-            <tr><th>N_skipped</th><td id="nSkipped">0</td></tr>
-            <tr><th>Active requests</th><td id="active">0</td></tr>
-            <tr><th>Gateway uptime</th><td id="uptime">0 s</td></tr>
-          </tbody></table>
+          <table>
+            <tbody>
+              <tr>
+                <th>N_sent</th>
+                <td id="nSent">0</td>
+              </tr>
+              <tr>
+                <th>N_success</th>
+                <td id="successful">0</td>
+              </tr>
+              <tr>
+                <th>N_failed</th>
+                <td id="failed">0</td>
+              </tr>
+              <tr>
+                <th>N_completed</th>
+                <td id="nCompleted">0</td>
+              </tr>
+              <tr>
+                <th>N_unresolved</th>
+                <td id="nUnresolved">0</td>
+              </tr>
+              <tr>
+                <th>N_skipped</th>
+                <td id="nSkipped">0</td>
+              </tr>
+              <tr>
+                <th>Active requests</th>
+                <td id="active">0</td>
+              </tr>
+              <tr>
+                <th>Gateway uptime</th>
+                <td id="uptime">0 s</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

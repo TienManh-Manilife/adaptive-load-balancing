@@ -26,6 +26,27 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIOS_PATH = ROOT / "utils" / "scenarios.txt"
 DEFAULT_OUTPUT_PATH = ROOT / "results" / "results_benchmark.csv"
+# Canonical execution order is controlled by scenarios.txt.
+BASELINE_ORDER = ["RR", "R", "LC", "LRT", "WRR", "NginX", "HAProxy", "ALB-MTT"]
+BASELINE_ARCH = {
+    "RR": "basic", "R": "basic", "LC": "basic", "LRT": "basic",
+    "WRR": "basic", "NginX": "nginx", "HAProxy": "haproxy", "ALB-MTT": "basic",
+}
+BASELINE_ALGORITHM = {
+    "RR": "round_robin",
+    "R": "random",
+    "LC": "least_connections",
+    "LRT": "least_response_time",
+    "WRR": "weighted_round_robin",
+    # Uses the project's existing adaptive RR/LCS policy. This does not invent
+    # a separate algorithm implementation; it labels that implemented baseline ALB-MTT.
+    "ALB-MTT": "adaptive_rr_lcs",
+}
+BASELINE_VARIANT = {
+    "RR": "RR", "R": "R", "LC": "LC", "LRT": "LRT", "WRR": "WRR",
+    "NginX": "NginX", "HAProxy": "HAProxy", "ALB-MTT": "ALB-MTT",
+}
+WORKLOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up"]
 BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "adaptive_rr_lcs", "hybrid_rr_lcs"]
 CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_active_requests server_a_avg_processing_ms server_a_request_count server_a_error_count server_b_rps server_b_cpu_pct server_b_ram_pct server_b_active_requests server_b_avg_processing_ms server_b_request_count server_b_error_count server_c_rps server_c_cpu_pct server_c_ram_pct server_c_active_requests server_c_avg_processing_ms server_c_request_count server_c_error_count system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
 assert len(CSV_COLUMNS) == 57
@@ -214,6 +235,8 @@ class Runner:
                 if not actual.get("enabled"):
                     raise RuntimeError(f"Adaptive policy did not enable: {actual}")
             else:
+                # Always disable the adaptive controller for fixed baselines.
+                self.post_gateway("/policy/auto", json={"enabled": False})
                 actual = self.post_gateway("/algorithm/" + algo)
                 if actual.get("current_algorithm") != algo:
                     raise RuntimeError(f"Algorithm mismatch {algo}: {actual}")
@@ -241,7 +264,8 @@ class Runner:
         done = [e for e in events if e["type"] == "request" and a <= e["completed_at"] < b and e["phase_sent"] != "warmup"]
         success = [e for e in done if e["ok"]]
         failed = len(done) - len(success)
-        lat = [e["latency_ms"] for e in done]
+        # Latency percentiles are calculated only from successful requests.
+        lat = [e["latency_ms"] for e in success]
         snap = self.metric_at(samples, b)
         row = {key: "" for key in CSV_COLUMNS}
         row.update(benchmark_id=self.batch_id, scenario_id=s["id"], run_id=run_id,
@@ -258,11 +282,11 @@ class Runner:
                    sla_p95_limit_ms=float(s.get("sla_p95_limit_ms", 300)),
                    sla_error_limit_pct=float(s.get("sla_error_limit_pct", 1)),
                    controller_policy=(
-                       "active_connections_spread_v1" if variant == "basic_adaptive_rr_lcs"
-                       else "request_split_50_50" if variant == "basic_hybrid_rr_lcs" else ""
+                       "active_connections_spread_v1" if s.get("baseline") == "ALB-MTT"
+                       else "" 
                    ),
                    selected_action="", notes="")
-        if variant == "basic_adaptive_rr_lcs":
+        if s.get("baseline") == "ALB-MTT":
             actions = []
             algorithms = []
             for event in done:
@@ -277,7 +301,7 @@ class Runner:
             row["selected_action"] = ";".join(actions)
             if algorithms:
                 row["notes"] = "algorithms=" + ",".join(algorithms)
-        elif variant == "basic_hybrid_rr_lcs":
+        elif s.get("baseline") == "HYBRID":
             counts_by_strategy = {}
             for event in done:
                 strategy = event.get("routing_strategy", "")
@@ -329,7 +353,7 @@ class Runner:
 
     def execute(self, s, arch, algo, rep, seed, phase_list):
         self.prepare(arch, algo, seed)
-        variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
+        variant = BASELINE_VARIANT[s["baseline"]]
         run_id = f"{self.batch_id}_{s['id']}_{variant}_run{rep:02d}"
         warmup = float(self.args.warmup if self.args.warmup is not None else s["warmup"])
         if not math.isfinite(warmup) or warmup < 0 or warmup > 3600:
@@ -337,7 +361,8 @@ class Runner:
         schedule = ([{"name": "warmup", "rps": phase_list[0]["rps"], "duration": warmup}] if warmup else []) + phase_list
         with tempfile.TemporaryDirectory(prefix="cloud_bench_") as tmp:
             folder = Path(tmp)
-            config = {"target_url": self.urls[arch], "workload": s["workload"],
+            config = {"target_url": self.urls[arch],
+                      "workload": s.get("backend_workload", "medium"),
                       "payload_size": int(s.get("payload_size", 100)), "phases": schedule,
                       "max_pending": self.args.max_pending}
             config_file, events_file = folder / "config.json", folder / "events.jsonl"
@@ -555,37 +580,95 @@ class Runner:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Multi-architecture Cloud_AI benchmark (57-column CSV)")
+    parser = argparse.ArgumentParser(
+        description="Sequential load-balancer benchmark: RR -> R -> LC -> LRT -> WRR -> NginX -> HAProxy -> ALB-MTT"
+    )
     parser.add_argument("--scenarios-file", "-f", type=Path, default=DEFAULT_SCENARIOS_PATH)
     parser.add_argument("--output", "-o", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--gateway-url", "-g", default=os.getenv("BASIC_URL", DEFAULT_URLS["basic"]))
     parser.add_argument("--nginx-url", default=os.getenv("NGINX_URL", DEFAULT_URLS["nginx"]))
     parser.add_argument("--haproxy-url", default=os.getenv("HAPROXY_URL", DEFAULT_URLS["haproxy"]))
-    parser.add_argument("--ai-url", default=os.getenv("AI_URL", ""), help="Requires deployed AI endpoint; never uses Basic as a fallback")
+    parser.add_argument("--ai-url", default=os.getenv("AI_URL", ""), help=argparse.SUPPRESS)
     for sid, port in zip("abc", (8001, 8002, 8003)):
         parser.add_argument(f"--backend-{sid}-url", default=os.getenv(f"BACKEND_{sid.upper()}_URL", f"http://127.0.0.1:{port}"))
     parser.add_argument("--scenario", "-s", help="Comma-separated scenario IDs")
-    parser.add_argument("--architecture", "-a", default="basic", choices=["basic", "ai", "nginx", "haproxy", "all"])
-    parser.add_argument("--algorithms", default=",".join(BASIC_ALGORITHMS))
-    parser.add_argument("--limit", "-n", type=int)
+    parser.add_argument("--architecture", "-a", default="all", choices=["basic", "nginx", "haproxy", "all"],
+                        help="Optional filter; default runs all eight baselines in scenario-file order")
+    parser.add_argument("--limit", "-n", type=int, help="Run only the first N selected scenarios")
     parser.add_argument("--repeat", "-r", type=int)
-    parser.add_argument("--duration", "-d", type=float)
+    parser.add_argument("--duration", "-d", type=float,
+                        help="Override duration per steady/burst/ramp phase (ramp step duration too)")
     parser.add_argument("--warmup", "-w", type=float)
     parser.add_argument("--cooldown", "-c", type=float)
     parser.add_argument("--max-pending", type=int, default=250)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true",
-                        help="Resume an existing output CSV and skip completed scenario/variant/repeat runs")
+                        help="Skip completed scenario/baseline/repeat groups in an existing CSV")
     args = parser.parse_args()
+
     defaults, scenarios = parse_scenarios(args.scenarios_file)
-    selected = {s.strip() for s in args.scenario.split(",")} if args.scenario else None
-    candidates = [s for s in scenarios if (selected is None or s.get("id") in selected) and
-                  (args.architecture == "all" or s.get("architecture") == args.architecture)]
-    ids = [s.get("id") for s in candidates]
-    if len(ids) != len(set(ids)):
-        raise ValueError("Duplicate selected scenario IDs")
-    if selected is not None and selected - set(ids):
-        raise ValueError(f"Scenario IDs not found in selected architecture: {selected-set(ids)}")
+    if not scenarios:
+        raise ValueError(f"No scenarios found in {args.scenarios_file}")
+
+    # Enforce canonical ordering rather than trusting arbitrary file ordering.
+    # Within each baseline, enforce Low -> Medium -> High -> Burst -> Ramp-up.
+    baseline_rank = {name: i for i, name in enumerate(BASELINE_ORDER)}
+    workload_rank = {name: i for i, name in enumerate(WORKLOAD_ORDER)}
+    seen_ids = set()
+    for s in scenarios:
+        sid = s.get("id", "")
+        if not sid or sid in seen_ids:
+            raise ValueError(f"Missing or duplicate scenario id: {sid!r}")
+        seen_ids.add(sid)
+        baseline = s.get("baseline")
+        workload = s.get("workload")
+        if baseline not in BASELINE_ARCH:
+            raise ValueError(f"Unknown baseline {baseline!r} in scenario {sid}")
+        if workload not in workload_rank:
+            raise ValueError(f"Unknown workload {workload!r} in scenario {sid}; expected {WORKLOAD_ORDER}")
+        expected_arch = BASELINE_ARCH[baseline]
+        if s.get("architecture") != expected_arch:
+            raise ValueError(f"Scenario {sid}: baseline {baseline} requires architecture={expected_arch}")
+        if baseline in ("NginX", "HAProxy") and s.get("pattern") not in ("steady", "burst", "ramp"):
+            raise ValueError(f"Unsupported pattern for {baseline}: {s.get('pattern')}")
+        if int(args.repeat if args.repeat is not None else s.get("repeat", defaults.get("repeat", 1))) < 1:
+            raise ValueError(f"Repeat must be >=1 for scenario {sid}")
+        for k in ("warmup", "cooldown"):
+            v = float(getattr(args, k) if getattr(args, k) is not None else s.get(k, defaults.get(k, 0)))
+            if not math.isfinite(v) or v < 0 or v > 3600:
+                raise ValueError(f"Invalid {k} in {sid}: {v}")
+        phases_for(s, args.duration)
+
+    expected_order = sorted(
+        scenarios,
+        key=lambda s: (baseline_rank[s["baseline"]], workload_rank[s["workload"]])
+    )
+    # File order must match the requested experiment order, so the plan is explicit.
+    actual_keys = [(s["baseline"], s["workload"]) for s in scenarios]
+    expected_keys = [(s["baseline"], s["workload"]) for s in expected_order]
+    if actual_keys != expected_keys:
+        raise ValueError(
+            "Scenario order is incorrect. Required order is each baseline in "
+            f"{BASELINE_ORDER}, each with {WORKLOAD_ORDER}. Reorder scenarios.txt."
+        )
+    if len(scenarios) != len(BASELINE_ORDER) * len(WORKLOAD_ORDER):
+        raise ValueError(
+            f"Expected {len(BASELINE_ORDER) * len(WORKLOAD_ORDER)} scenarios "
+            f"(8 baselines x 5 workloads), found {len(scenarios)}"
+        )
+    for baseline in BASELINE_ORDER:
+        got = [s["workload"] for s in scenarios if s["baseline"] == baseline]
+        if got != WORKLOAD_ORDER:
+            raise ValueError(f"{baseline} workload order is {got}; expected {WORKLOAD_ORDER}")
+
+    selected_ids = {v.strip() for v in args.scenario.split(",")} if args.scenario else None
+    candidates = [s for s in scenarios
+                  if (selected_ids is None or s["id"] in selected_ids)
+                  and (args.architecture == "all" or s["architecture"] == args.architecture)]
+    if selected_ids is not None:
+        unknown = selected_ids - seen_ids
+        if unknown:
+            raise ValueError(f"Unknown scenario IDs: {sorted(unknown)}")
     if args.limit is not None:
         if args.limit < 1:
             raise ValueError("--limit must be positive")
@@ -593,86 +676,56 @@ def main():
     if not candidates:
         print("No matching scenarios")
         return
-    algos = [x.strip() for x in args.algorithms.split(",")]
-    if not algos or len(algos) != len(set(algos)) or any(x not in BASIC_ALGORITHMS for x in algos):
-        raise ValueError(f"Invalid Basic algorithms: {algos}")
     if args.max_pending < 1 or args.max_pending > 5000:
         raise ValueError("--max-pending must be 1..5000")
-    if args.ai_url and args.ai_url.rstrip("/") == args.gateway_url.rstrip("/"):
-        raise ValueError("AI URL must not equal Basic Gateway URL")
-    for scenario in candidates:
-        if scenario.get("architecture") not in ("basic", "ai", "nginx", "haproxy"):
-            raise ValueError(f"Invalid architecture: {scenario.get('id')}")
-        if scenario.get("workload") not in ("light", "medium", "heavy"):
-            raise ValueError(f"Invalid workload: {scenario.get('id')}")
-        if int(args.repeat if args.repeat is not None else scenario["repeat"]) < 1:
-            raise ValueError("Repeat must be >=1")
-        for k in ("warmup", "cooldown"):
-            v = float(getattr(args, k) if getattr(args, k) is not None else scenario[k])
-            if not math.isfinite(v) or v < 0 or v > 3600:
-                raise ValueError(f"Invalid {k}: {v}")
-        phases_for(scenario, args.duration)
-    print(f"[INFO] {len(candidates)} scenarios selected; {len(algos)} Basic algorithms")
+    if args.ai_url:
+        raise ValueError("AI architecture is outside this benchmark matrix; do not pass --ai-url")
+
+    print(f"[PLAN] {len(candidates)} scenario(s); canonical baseline/workload order:")
+    for s in candidates:
+        print(f"  {s['baseline']:8s} -> {s['workload']:7s} | {s['id']} | "
+              f"{s['pattern']} | {len(phases_for(s, args.duration))} phase(s)")
     if args.dry_run:
-        for scenario in candidates:
-            print(scenario["id"], scenario["architecture"], scenario["workload"], scenario["pattern"], len(phases_for(scenario, args.duration)), "phases")
         return
+
     runner = Runner(args)
-    total = 0
+    total_rows = 0
     try:
-        active = [s for s in candidates if s["architecture"] != "ai" or runner.urls["ai"]]
-        skipped = len(candidates) - len(active)
-        if skipped:
-            print(f"[SKIP] {skipped} AI scenarios: --ai-url is unset; no synthetic results")
-
-        completed = runner.completed_run_keys(active)
-
-        planned = []
-        for scenario in active:
-            arch = scenario["architecture"]
-            repeats = int(args.repeat if args.repeat is not None else scenario["repeat"])
+        completed = runner.completed_run_keys(candidates)
+        jobs = []
+        for s in candidates:
+            arch = s["architecture"]
+            variant = BASELINE_VARIANT[s["baseline"]]
+            repeats = int(args.repeat if args.repeat is not None else s.get("repeat", defaults.get("repeat", 1)))
+            algo = BASELINE_ALGORITHM.get(s["baseline"])
             for rep in range(1, repeats + 1):
-                for algo in (algos if arch == "basic" else [None]):
-                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
-                    planned.append((scenario["id"], arch, variant, rep))
-
+                key = (s["id"], arch, variant, rep)
+                jobs.append((s, arch, algo, rep, key))
         if args.resume:
-            already_done = sum(key in completed for key in planned)
-            print(f"[RESUME] Planned logical runs: {len(planned)} | "
-                  f"already complete: {already_done} | remaining: {len(planned) - already_done}")
+            remaining = sum(job[4] not in completed for job in jobs)
+            print(f"[RESUME] {len(jobs)} planned run(s), {len(jobs)-remaining} complete, {remaining} remaining")
 
-        for scenario in active:
-            arch = scenario["architecture"]
-            phase_list = phases_for(scenario, args.duration)
-            repeats = int(args.repeat if args.repeat is not None else scenario["repeat"])
-
-            scenario_jobs = []
-            for rep in range(1, repeats + 1):
-                for algo in (algos if arch == "basic" else [None]):
-                    variant = ("basic_adaptive_rr_lcs" if algo == "adaptive_rr_lcs" else "basic_" + algo) if arch == "basic" else arch
-                    key = (scenario["id"], arch, variant, rep)
-                    scenario_jobs.append((rep, algo, key))
-
-            remaining_jobs = [job for job in scenario_jobs if job[2] not in completed]
-            if not remaining_jobs:
-                if args.resume:
-                    print(f"[RESUME][SKIP] scenario complete: {scenario['id']}")
+        current_arch = None
+        for s, arch, algo, rep, key in jobs:
+            if args.resume and key in completed:
+                print(f"[RESUME][SKIP] {s['baseline']} -> {s['workload']} repeat {rep}")
                 continue
-
-            runner.ready(arch)
-
-            for rep, algo, key in remaining_jobs:
-                if args.resume:
-                    print(f"[RESUME][RUN] {scenario['id']} | {key[2]} | repeat {rep}")
-                total += runner.execute(
-                    scenario, arch, algo, rep,
-                    int(scenario.get("seed", defaults["seed"])),
-                    phase_list
-                )
-                cooldown = float(args.cooldown if args.cooldown is not None else scenario["cooldown"])
-                if cooldown:
-                    time.sleep(cooldown)
-        print(f"[COMPLETE] {total} CSV rows in {args.output}")
+            if current_arch != arch:
+                runner.ready(arch)
+                current_arch = arch
+            print(f"[ORDER] {s['baseline']} -> {s['workload']} -> repeat {rep}")
+            phase_list = phases_for(s, args.duration)
+            rows = runner.execute(
+                s, arch, algo, rep,
+                int(s.get("seed", defaults.get("seed", 42))),
+                phase_list
+            )
+            total_rows += rows
+            cooldown = float(args.cooldown if args.cooldown is not None
+                             else s.get("cooldown", defaults.get("cooldown", 0)))
+            if cooldown:
+                time.sleep(cooldown)
+        print(f"[COMPLETE] {total_rows} CSV row(s) appended to {args.output}")
     finally:
         runner.close()
 

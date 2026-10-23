@@ -31,8 +31,3 @@ try:
     webbrowser.open("http://127.0.0.1:8000")
 except Exception:
     pass
-
-# raise SystemExit(subprocess.call([
-#     sys.executable, "-m", "uvicorn", "gateway.app:app",
-#     "--host", "0.0.0.0", "--port", "8004"
-# ], cwd=ROOT, env=env))
