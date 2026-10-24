@@ -520,7 +520,7 @@ async def work(body: WorkRequest):
             raise HTTPException(status_code=503, detail="Gateway client not started")
         response = await client.post(f"{BACKENDS[server_id]}/work", json=body.model_dump())
         if response.status_code >= 400:
-            raise HTTPException(status_code=response.status_code, detail=response.text)
+            raise HTTPException(status_code=response.status_code, detail=response.text, headers={"X-Backend-ID": server_id})
         data = response.json()
         ok = True
         return {
@@ -532,9 +532,9 @@ async def work(body: WorkRequest):
             "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
         }
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=503, detail=f"Backend unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"Backend unavailable: {exc}", headers={"X-Backend-ID": server_id} if server_id in BACKENDS else None) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=502, detail="Invalid backend response") from exc
+        raise HTTPException(status_code=502, detail="Invalid backend response", headers={"X-Backend-ID": server_id} if server_id in BACKENDS else None) from exc
     finally:
         elapsed = time.perf_counter() - started
         event = {

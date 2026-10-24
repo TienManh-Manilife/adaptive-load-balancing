@@ -20,7 +20,7 @@ V2 goals
 
 Input
 -----
-The script expects the 57-column CSV emitted by utils/run_benchmark*.py.
+The script accepts the current benchmark CSV schema, including the expanded metric columns, and also older 57-column CSVs.
 It also works on an incomplete/partially resumed benchmark CSV.
 
 Outputs
@@ -101,7 +101,7 @@ REQUIRED_COLUMNS = {
     "sla_error_limit_pct", "sla_pass", "notes",
 }
 
-SKIPPED_RE = re.compile(r"generator_skipped_slots=(\d+)")
+SKIPPED_RE = re.compile(r"generator_skipped_(?:slots|total_for_run)=(\d+)")
 
 if hasattr(sys.stdout, "reconfigure"):
     try:

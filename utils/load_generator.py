@@ -6,6 +6,7 @@ record per sent request. It does not pretend a missed scheduling slot was sent.
 import argparse
 import asyncio
 import json
+import math
 import time
 from pathlib import Path
 
@@ -32,22 +33,30 @@ async def run(config: dict, events_path: Path):
                 file.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
                 queue.task_done()
 
-    async def fire(client, phase, index):
+    async def fire(client, phase, index, scheduled_at):
         sent_at = time.time()
         ok, server_id, code, problem = False, "", 0, ""
         routing_algorithm, routing_strategy, policy_action = "", "", None
+        processing_time_ms = None
         try:
             response = await client.post(gateway + "/work", json={
                 "payload_size": config["payload_size"], "workload": config["workload"]
             })
             code = response.status_code
+            # Gateway adds this header once a backend has actually been selected,
+            # including when the backend later returns an error.
+            server_id = response.headers.get("X-Backend-ID", "")
             ok = 200 <= code < 400
             if ok:
                 data = response.json()
-                server_id = data.get("server_id", "")
+                server_id = data.get("server_id", server_id)
                 routing_algorithm = data.get("routing_algorithm", "")
                 routing_strategy = data.get("routing_strategy", "")
                 policy_action = data.get("policy_action")
+                try:
+                    processing_time_ms = float(data.get("processing_time_ms"))
+                except (TypeError, ValueError):
+                    processing_time_ms = None
             else:
                 problem = response.text[:160]
         except Exception as exc:
@@ -55,13 +64,14 @@ async def run(config: dict, events_path: Path):
         completed_at = time.time()
         records["successful" if ok else "failed"] += 1
         await queue.put({"type": "request", "phase_sent": phase["name"],
-                         "request_index": index, "sent_at": sent_at,
-                         "completed_at": completed_at, "latency_ms": (completed_at - sent_at) * 1000,
+                         "request_index": index, "scheduled_at": scheduled_at,
+                         "sent_at": sent_at, "completed_at": completed_at,
+                         "latency_ms": (completed_at - sent_at) * 1000,
+                         "processing_time_ms": processing_time_ms,
                          "ok": ok, "status_code": code, "server_id": server_id,
-                         "routing_algorithm": routing_algorithm if ok else "",
-                         "routing_strategy": routing_strategy if ok else "",
-                         "policy_action": policy_action if ok else None,
-                         "error": problem})
+                         "routing_algorithm": routing_algorithm,
+                         "routing_strategy": routing_strategy,
+                         "policy_action": policy_action, "error": problem})
 
     # A fixed pool prevents unbounded memory when the Gateway/Backends stall.
     limits = httpx.Limits(max_connections=max_pending, max_keepalive_connections=min(100, max_pending))
@@ -74,32 +84,45 @@ async def run(config: dict, events_path: Path):
                 epoch_start = time.time()
                 await queue.put({"type": "phase", "name": phase["name"],
                                  "started_at": epoch_start, "duration": duration, "target_rps": rps})
-                due = phase_start
                 interval = 1.0 / rps
                 index = 0
-                while True:
+                phase_end = phase_start + duration
+                slot_index = 0
+                # Integer slot indices avoid floating-point drift (e.g. 11 slots
+                # accidentally produced for a 10-RPS, one-second phase).
+                while slot_index * interval < duration - 1e-9:
+                    slot_offset = slot_index * interval
+                    due = phase_start + slot_offset
                     now = time.monotonic()
-                    if now >= phase_start + duration:
-                        break
                     if now < due:
-                        await asyncio.sleep(min(due - now, phase_start + duration - now))
+                        await asyncio.sleep(min(due - now, max(0.0, phase_end - now)))
                         continue
-                    if len(pending) >= max_pending:
+                    scheduled_at = epoch_start + slot_offset
+                    # Never send a late burst after the phase ends. Mark that slot
+                    # skipped; every planned slot remains represented exactly once.
+                    if now >= phase_end or len(pending) >= max_pending:
                         records["skipped"] += 1
+                        await queue.put({"type": "slot", "phase_sent": phase["name"],
+                                         "scheduled_at": scheduled_at, "sent": False})
                     else:
                         index += 1
-                        task = asyncio.create_task(fire(client, phase, index))
+                        await queue.put({"type": "slot", "phase_sent": phase["name"],
+                                         "scheduled_at": scheduled_at, "sent": True})
+                        task = asyncio.create_task(fire(client, phase, index, scheduled_at))
                         pending.add(task)
                         task.add_done_callback(pending.discard)
                         records["sent"] += 1
                         records["peak_pending"] = max(records["peak_pending"], len(pending))
-                    due += interval
-                    # Missed slots are counted as skipped rather than burst-replayed.
+                    slot_index += 1
+                    # Missed deadlines are skipped rather than replayed in a burst.
                     now = time.monotonic()
-                    if due < now - interval:
-                        missed = int((now - due) / interval) + 1
-                        records["skipped"] += missed
-                        due += missed * interval
+                    while (slot_index * interval < duration - 1e-9
+                           and phase_start + slot_index * interval < now - interval):
+                        skipped_at = epoch_start + slot_index * interval
+                        records["skipped"] += 1
+                        await queue.put({"type": "slot", "phase_sent": phase["name"],
+                                         "scheduled_at": skipped_at, "sent": False})
+                        slot_index += 1
                 # Warmup must not leak into the first measured window.
                 # Other adjacent measured phases retain natural overlap.
                 if phase["name"] == "warmup" and pending:

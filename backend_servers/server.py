@@ -2,6 +2,7 @@ import asyncio
 import math
 import os
 import time
+from pathlib import Path
 from typing import Literal
 
 import psutil
@@ -14,10 +15,71 @@ PORT = int(os.getenv("PORT", "8001"))
 app = FastAPI(title=f"Backend Service - {SERVER_ID}")
 
 active_requests = 0
+request_count = 0
+error_count = 0
+total_processing_time_ms = 0.0
 
 process = psutil.Process(os.getpid())
-# Prime cpu_percent so later non-blocking reads are meaningful.
+# Keep process-level metrics separate; the benchmark resource metrics must be
+# container-level and must not silently fall back to process RSS/CPU.
 process.cpu_percent(interval=None)
+_last_cgroup_cpu = None
+_last_cgroup_wall = None
+
+
+def _read_text(path: str):
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _container_metrics():
+    """Return cgroup-v2 CPU% and RAM MB, or None when unavailable.
+
+    CPU percentage is normalized to the container CPU quota. With no quota,
+    the host logical CPU count is used as the available CPU capacity.
+    """
+    global _last_cgroup_cpu, _last_cgroup_wall
+    cpu_stat = _read_text("/sys/fs/cgroup/cpu.stat")
+    memory_current = _read_text("/sys/fs/cgroup/memory.current")
+    cpu_max = _read_text("/sys/fs/cgroup/cpu.max")
+    if cpu_stat is None or memory_current is None:
+        return {"cpu_pct": None, "ram_mb": None, "available": False}
+
+    stat = {}
+    for line in cpu_stat.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                stat[parts[0]] = int(parts[1])
+            except ValueError:
+                pass
+    usage_usec = stat.get("usage_usec")
+    now = time.monotonic()
+    cpu_pct = None
+    if usage_usec is not None and _last_cgroup_cpu is not None and _last_cgroup_wall is not None:
+        elapsed = now - _last_cgroup_wall
+        delta_cpu_seconds = max(0, usage_usec - _last_cgroup_cpu) / 1_000_000.0
+        if elapsed > 0:
+            available_cpus = float(os.cpu_count() or 1)
+            if cpu_max:
+                fields = cpu_max.split()
+                if len(fields) == 2 and fields[0] != "max":
+                    try:
+                        quota, period = int(fields[0]), int(fields[1])
+                        if quota > 0 and period > 0:
+                            available_cpus = quota / period
+                    except ValueError:
+                        pass
+            if available_cpus > 0:
+                cpu_pct = min(100.0, delta_cpu_seconds / (elapsed * available_cpus) * 100.0)
+    _last_cgroup_cpu, _last_cgroup_wall = usage_usec, now
+    try:
+        ram_mb = int(memory_current) / (1024 * 1024)
+    except ValueError:
+        ram_mb = None
+    return {"cpu_pct": cpu_pct, "ram_mb": ram_mb, "available": True}
 
 
 class WorkRequest(BaseModel):
@@ -73,10 +135,11 @@ async def _run_workload(kind: str, payload_size: int) -> None:
 
 @app.post("/work")
 async def do_work(body: WorkRequest):
-    global active_requests
+    global active_requests, request_count, error_count, total_processing_time_ms
 
     active_requests += 1
     started = time.perf_counter()
+    failed = False
 
     try:
         await _run_workload(body.workload, body.payload_size)
@@ -89,28 +152,47 @@ async def do_work(body: WorkRequest):
             "processing_time_sec": round(duration, 4),
         }
     except Exception as exc:
+        failed = True
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        request_count += 1
+        total_processing_time_ms += duration_ms
+        if failed:
+            error_count += 1
         active_requests = max(0, active_requests - 1)
 
 
 @app.get("/metrics")
 def get_metrics():
-    """Backend-local telemetry used by the Gateway's current metric set."""
+    """Backend-local telemetry. Counters are cumulative until /reset."""
     memory_info = process.memory_info()
+    container = _container_metrics()
     return {
         "server_id": SERVER_ID,
         "port": PORT,
-        "cpu_ba": round(process.cpu_percent(interval=None), 2),
-        "ram_ba_mb": round(memory_info.rss / (1024 * 1024), 2),
+        # cpu_ba / ram_ba_mb are container metrics consumed by the benchmark.
+        # They are None outside a readable cgroup-v2 container, not process proxies.
+        "cpu_ba": round(container["cpu_pct"], 2) if container["cpu_pct"] is not None else None,
+        "ram_ba_mb": round(container["ram_mb"], 2) if container["ram_mb"] is not None else None,
+        "container_metrics_available": container["available"],
+        "process_cpu_pct": round(process.cpu_percent(interval=None), 2),
+        "process_ram_mb": round(memory_info.rss / (1024 * 1024), 2),
         "arpb": active_requests,
+        "request_count": request_count,
+        "error_count": error_count,
+        "total_processing_time_ms": round(total_processing_time_ms, 2),
     }
+
 
 @app.post("/reset")
 def reset_metrics():
-    global active_requests
+    global active_requests, request_count, error_count, total_processing_time_ms
     if active_requests:
         raise HTTPException(status_code=409, detail="Backend has active requests")
     active_requests = 0
+    request_count = 0
+    error_count = 0
+    total_processing_time_ms = 0.0
     process.cpu_percent(interval=None)
     return {"reset": True, "server_id": SERVER_ID}

@@ -48,8 +48,8 @@ BASELINE_VARIANT = {
 }
 WORKLOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up"]
 BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "adaptive_rr_lcs", "hybrid_rr_lcs"]
-CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_active_requests server_a_avg_processing_ms server_a_request_count server_a_error_count server_b_rps server_b_cpu_pct server_b_ram_pct server_b_active_requests server_b_avg_processing_ms server_b_request_count server_b_error_count server_c_rps server_c_cpu_pct server_c_ram_pct server_c_active_requests server_c_avg_processing_ms server_c_request_count server_c_error_count system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
-assert len(CSV_COLUMNS) == 57
+CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_ram_mb server_a_ram_avg_mb server_a_ram_max_mb server_a_active_requests server_a_active_requests_avg server_a_active_requests_max server_a_avg_processing_ms server_a_request_count server_a_error_count server_a_request_share_pct server_b_rps server_b_cpu_pct server_b_ram_pct server_b_ram_mb server_b_ram_avg_mb server_b_ram_max_mb server_b_active_requests server_b_active_requests_avg server_b_active_requests_max server_b_avg_processing_ms server_b_request_count server_b_error_count server_b_request_share_pct server_c_rps server_c_cpu_pct server_c_ram_pct server_c_ram_mb server_c_ram_avg_mb server_c_ram_max_mb server_c_active_requests server_c_active_requests_avg server_c_active_requests_max server_c_avg_processing_ms server_c_request_count server_c_error_count server_c_request_share_pct system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct load_imbalance_cv n_sent n_planned n_success n_failed n_completed n_unresolved n_skipped completion_rate_pct success_rate_pct unresolved_rate_pct n_sla_evaluated n_sla_pass sla_pass_rate_pct adaptation_time_ms recovery_time_ms sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
+assert len(CSV_COLUMNS) == 91
 
 DEFAULT_URLS = {
     "basic": "http://127.0.0.1:8000",
@@ -170,7 +170,7 @@ class Runner:
         return response.json()
 
     def backend_snapshot(self):
-        """Uniform source: process CPU/RAM/active counters of each backend."""
+        """Collect container CPU/RAM and backend active-request telemetry."""
         out = {}
         for sid, base in self.backend_urls.items():
             response = self.client.get(base + "/metrics")
@@ -245,7 +245,7 @@ class Runner:
             # Proxy benchmarks do not route control traffic through the Basic Gateway.
             for sid, base in self.backend_urls.items():
                 metrics = self.client.get(base + "/metrics").json()
-                if int(metrics.get("active_requests", 0)):
+                if int(metrics.get("arpb", metrics.get("active_requests", 0))):
                     raise RuntimeError(f"Backend {sid} has active requests: stop other traffic first")
             for sid, base in self.backend_urls.items():
                 res = self.client.post(base + "/reset")
@@ -259,42 +259,77 @@ class Runner:
         return candidates[-1] if candidates else (samples[0][1] if samples else {})
 
     def row(self, s, arch, variant, run_id, repeat_idx, seed, idx, phase, a, b, events, samples, skipped):
-        duration = b - a
-        sent = [e for e in events if e["type"] == "request" and a <= e["sent_at"] < b and e["phase_sent"] != "warmup"]
-        done = [e for e in events if e["type"] == "request" and a <= e["completed_at"] < b and e["phase_sent"] != "warmup"]
-        success = [e for e in done if e["ok"]]
-        failed = len(done) - len(success)
-        # Latency percentiles are calculated only from successful requests.
-        lat = [e["latency_ms"] for e in success]
+        """One-second record. Requests are assigned to the window in which they were sent."""
+        duration = max(0.0, b - a)
+        if duration <= 0:
+            raise ValueError(f"Invalid measurement window: {a}..{b}")
+        # The load generator emits one slot record for every planned request,
+        # whether sent or skipped. Assign both slots and completions by the
+        # scheduled slot time so window boundaries cannot break count identities.
+        slots = [
+            e for e in events if e.get("type") == "slot"
+            and e.get("phase_sent") == phase["name"]
+            and e.get("scheduled_at") is not None
+            and a <= float(e["scheduled_at"]) < b
+        ]
+        sent_slots = [e for e in slots if bool(e.get("sent"))]
+        requests = [
+            e for e in events if e.get("type") == "request"
+            and e.get("phase_sent") == phase["name"]
+            and e.get("scheduled_at") is not None
+            and a <= float(e["scheduled_at"]) < b
+        ]
+        success = [e for e in requests if e.get("completed_at") is not None and bool(e.get("ok"))]
+        failed = [e for e in requests if e.get("completed_at") is not None and not bool(e.get("ok"))]
+        completed = success + failed
+        n_sent = len(sent_slots)
+        n_planned = len(slots)
+        n_skipped = n_planned - n_sent
+        n_completed = len(completed)
+        n_unresolved = max(0, n_sent - n_completed)
+        lat = [float(e["latency_ms"]) for e in success if e.get("latency_ms") is not None]
+        in_window_samples = [(ts, snap) for ts, snap in samples if a <= ts < b]
         snap = self.metric_at(samples, b)
         row = {key: "" for key in CSV_COLUMNS}
-        row.update(benchmark_id=self.batch_id, scenario_id=s["id"], run_id=run_id,
-                   repeat_index=repeat_idx, seed=seed, timestamp_utc=iso(b), sample_index=idx,
-                   window_sec=round(duration, 6), architecture=arch, architecture_variant=variant,
-                   workload=s["workload"], pattern=s["pattern"], phase=phase["name"],
-                   target_rps=phase["target_rps"], actual_rps=round(len(sent)/duration, 3),
-                   throughput_rps=round(len(success)/duration, 3), total_requests=len(done),
-                   success_requests=len(success), failed_requests=failed,
-                   error_rate_pct=round(failed/len(done)*100, 4) if done else "",
-                   avg_latency_ms=round(statistics.fmean(lat), 2) if lat else "",
-                   p50_latency_ms=percentile(lat, .5), p95_latency_ms=percentile(lat, .95),
-                   p99_latency_ms=percentile(lat, .99),
-                   sla_p95_limit_ms=float(s.get("sla_p95_limit_ms", 300)),
-                   sla_error_limit_pct=float(s.get("sla_error_limit_pct", 1)),
-                   controller_policy=(
-                       "active_connections_spread_v1" if s.get("baseline") == "ALB-MTT"
-                       else "" 
-                   ),
-                   selected_action="", notes="")
+        p95_limit = float(s.get("sla_p95_limit_ms", 300))
+        error_limit = float(s.get("sla_error_limit_pct", 1))
+        n_success, n_failed = len(success), len(failed)
+        # If a sent request has no completion event by the end of the run/window,
+        # it remains unresolved instead of disappearing from the denominator.
+        sla_pass_events = [e for e in success if e.get("latency_ms") is not None and float(e["latency_ms"]) <= p95_limit]
+        n_sla_pass = len(sla_pass_events)
+        row.update(
+            benchmark_id=self.batch_id, scenario_id=s["id"], run_id=run_id,
+            repeat_index=repeat_idx, seed=seed, timestamp_utc=iso(b), sample_index=idx,
+            window_sec=round(duration, 6), architecture=arch, architecture_variant=variant,
+            workload=s["workload"], pattern=s["pattern"], phase=phase["name"],
+            target_rps=phase.get("target_rps", 0), actual_rps=round(n_sent / duration, 3),
+            throughput_rps=round(n_success / duration, 3), total_requests=n_completed,
+            success_requests=n_success, failed_requests=n_failed,
+            error_rate_pct=round(n_failed / n_sent * 100, 4) if n_sent else "N/A",
+            avg_latency_ms=round(statistics.fmean(lat), 2) if lat else "N/A",
+            p50_latency_ms=percentile(lat, .50) if lat else "N/A",
+            p95_latency_ms=percentile(lat, .95) if lat else "N/A",
+            p99_latency_ms=percentile(lat, .99) if lat else "N/A",
+            gateway_overhead_ms="N/A",
+            n_sent=n_sent, n_planned=n_planned, n_success=n_success, n_failed=n_failed,
+            n_completed=n_completed, n_unresolved=n_unresolved, n_skipped=n_skipped,
+            completion_rate_pct=round(n_completed / n_sent * 100, 4) if n_sent else "N/A",
+            success_rate_pct=round(n_success / n_sent * 100, 4) if n_sent else "N/A",
+            unresolved_rate_pct=round(n_unresolved / n_sent * 100, 4) if n_sent else "N/A",
+            n_sla_evaluated=n_sent, n_sla_pass=n_sla_pass,
+            sla_pass_rate_pct=round(n_sla_pass / n_sent * 100, 4) if n_sent else "N/A",
+            adaptation_time_ms="N/A", recovery_time_ms="N/A",
+            sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
+            controller_policy="active_connections_spread_v1" if s.get("baseline") == "ALB-MTT" else "",
+            selected_action="", notes=""
+        )
         if s.get("baseline") == "ALB-MTT":
-            actions = []
-            algorithms = []
-            for event in done:
+            actions, algorithms = [], []
+            for event in completed:
                 action = event.get("policy_action")
-                if isinstance(action, dict):
-                    label = action.get("action", "")
-                    if label and label not in actions:
-                        actions.append(label)
+                if isinstance(action, dict) and action.get("action") and action["action"] not in actions:
+                    actions.append(action["action"])
                 selected = event.get("routing_algorithm", "")
                 if selected and selected not in algorithms:
                     algorithms.append(selected)
@@ -302,52 +337,80 @@ class Runner:
             if algorithms:
                 row["notes"] = "algorithms=" + ",".join(algorithms)
         elif s.get("baseline") == "HYBRID":
-            counts_by_strategy = {}
-            for event in done:
+            counts = {}
+            for event in completed:
                 strategy = event.get("routing_strategy", "")
                 if strategy:
-                    counts_by_strategy[strategy] = counts_by_strategy.get(strategy, 0) + 1
-            row["selected_action"] = ";".join(
-                f"{name}={count}" for name, count in sorted(counts_by_strategy.items())
-            )
-            row["notes"] = "routing_strategy_counts=" + row["selected_action"]
-        # Measured client-end-to-end latency cannot isolate proxy/gateway overhead.
-        # Per-backend RPS is based on successfully identified completed responses.
-        counts = []
-        cpu, ram = [], []
+                    counts[strategy] = counts.get(strategy, 0) + 1
+            row["selected_action"] = ";".join(f"{k}={v}" for k, v in sorted(counts.items()))
+
+        identified_routed_total = sum(1 for e in requests if e.get("server_id") in ("A", "B", "C"))
+        routed_counts, cpu_values, ram_values = [], [], []
         for sid in "ABC":
-            info = snap.get(sid, {})
             prefix = f"server_{sid.lower()}_"
-            count = sum(e.get("server_id") == sid for e in success)
-            counts.append(count)
-            row[prefix + "rps"] = round(count / duration, 3)
-            mapping = {"cpu_pct": "cpu_percent", "ram_pct": "ram_percent",
-                       "active_requests": "active_requests", "avg_processing_ms": "avg_processing_time_ms",
-                       "request_count": "request_count", "error_count": "error_count"}
-            for key, source in mapping.items():
-                value = info.get(source)
-                row[prefix + key] = value if value is not None else ""
-            if row[prefix + "cpu_pct"] != "":
-                cpu.append(float(row[prefix + "cpu_pct"]))
-            if row[prefix + "ram_pct"] != "":
-                ram.append(float(row[prefix + "ram_pct"]))
-        row["system_cpu_avg_pct"] = round(statistics.fmean(cpu), 3) if len(cpu) == 3 else ""
-        row["system_ram_avg_pct"] = round(statistics.fmean(ram), 3) if len(ram) == 3 else ""
-        row["request_imbalance_pct"] = round((max(counts)-min(counts))/(sum(counts)/3)*100, 2) if sum(counts) else ""
-        if done and lat:
-            row["sla_pass"] = str(row["p95_latency_ms"] <= row["sla_p95_limit_ms"] and
-                                  row["error_rate_pct"] <= row["sla_error_limit_pct"]).lower()
-        else:
-            row["sla_pass"] = "false" if sent else ""
-        notes = []
-        if skipped:
-            notes.append(f"generator_skipped_slots={skipped} (see run log)")
+            info = snap.get(sid, {}) if isinstance(snap, dict) else {}
+            routed = sum(1 for e in requests if e.get("server_id") == sid)
+            routed_counts.append(routed)
+            row[prefix + "rps"] = round(routed / duration, 3)
+            row[prefix + "request_count"] = routed
+            row[prefix + "error_count"] = sum(1 for e in failed if e.get("server_id") == sid)
+            row[prefix + "request_share_pct"] = round(routed / identified_routed_total * 100, 4) if identified_routed_total else "N/A"
+            cpu_samples, ram_samples, active_samples, proc_samples = [], [], [], []
+            for _, sample in in_window_samples:
+                metric = sample.get(sid, {}) if isinstance(sample, dict) else {}
+                if metric.get("cpu_ba") is not None: cpu_samples.append(float(metric["cpu_ba"]))
+                if metric.get("ram_ba_mb") is not None: ram_samples.append(float(metric["ram_ba_mb"]))
+                if metric.get("arpb") is not None: active_samples.append(float(metric["arpb"]))
+            # Processing time is collected from actual completed responses, not
+            # from a non-existent /metrics field.
+            proc_samples = [float(e["processing_time_ms"]) for e in requests
+                            if e.get("server_id") == sid and e.get("processing_time_ms") is not None]
+            if not cpu_samples and info.get("cpu_ba") is not None: cpu_samples = [float(info["cpu_ba"])]
+            if not ram_samples and info.get("ram_ba_mb") is not None: ram_samples = [float(info["ram_ba_mb"])]
+            if not active_samples and info.get("arpb") is not None: active_samples = [float(info["arpb"])]
+            cpu = statistics.fmean(cpu_samples) if cpu_samples else None
+            ram_avg = statistics.fmean(ram_samples) if ram_samples else None
+            row[prefix + "cpu_pct"] = round(cpu, 3) if cpu is not None else "N/A"
+            row[prefix + "ram_pct"] = "N/A"
+            row[prefix + "ram_mb"] = round(float(info["ram_ba_mb"]), 3) if info.get("ram_ba_mb") is not None else "N/A"
+            row[prefix + "ram_avg_mb"] = round(ram_avg, 3) if ram_avg is not None else "N/A"
+            row[prefix + "ram_max_mb"] = round(max(ram_samples), 3) if ram_samples else "N/A"
+            row[prefix + "active_requests"] = info.get("arpb", "N/A")
+            row[prefix + "active_requests_avg"] = round(statistics.fmean(active_samples), 3) if active_samples else "N/A"
+            row[prefix + "active_requests_max"] = round(max(active_samples), 3) if active_samples else "N/A"
+            row[prefix + "avg_processing_ms"] = round(statistics.fmean(proc_samples), 3) if proc_samples else "N/A"
+            if cpu is not None: cpu_values.append(cpu)
+            if ram_avg is not None: ram_values.append(ram_avg)
+
+        row["system_cpu_avg_pct"] = round(statistics.fmean(cpu_values), 3) if cpu_values else "N/A"
+        row["system_ram_avg_pct"] = "N/A"
+        row["request_imbalance_pct"] = round((max(routed_counts)-min(routed_counts))/(sum(routed_counts)/3)*100, 3) if sum(routed_counts) else "N/A"
+        mean_routed = statistics.fmean(routed_counts) if routed_counts else 0
+        row["load_imbalance_cv"] = round(statistics.pstdev(routed_counts)/mean_routed, 6) if mean_routed else "N/A"
+        row["sla_pass"] = str(bool(lat) and row["p95_latency_ms"] != "N/A"
+                               and float(row["p95_latency_ms"]) <= p95_limit
+                               and (n_failed/n_sent*100 if n_sent else 0) <= error_limit).lower() if n_sent else "N/A"
+        notes = [row["notes"]] if row["notes"] else []
+        if skipped: notes.append(f"generator_skipped_slots={skipped}")
         if not snap or any(sid not in snap for sid in "ABC"):
-            notes.append("invalid experiment window: missing backend metrics")
-            row["sla_pass"] = "false"
-        if any(e.get("server_id") not in ("A", "B", "C") for e in success):
-            notes.append("invalid experiment window: success without backend ID")
-            row["sla_pass"] = "false"
+            notes.append("N/A: missing backend telemetry sample")
+        if any(e.get("server_id") not in ("A", "B", "C") for e in requests):
+            notes.append("RSpB denominator includes only requests with observed backend identity; pre-routing failures have no backend")
+        if n_completed > n_sent:
+            notes.append("COUNT_INCONSISTENCY: completed requests exceed sent slots")
+        if n_planned != n_sent + n_skipped:
+            notes.append("COUNT_INCONSISTENCY: n_planned != n_sent + n_skipped")
+        if n_sent != n_success + n_failed + n_unresolved:
+            notes.append("COUNT_INCONSISTENCY: n_sent != n_success + n_failed + n_unresolved")
+        # We retain phase markers and policy actions, but do not label the first
+        # policy switch as full adaptation: test.txt requires a predefined
+        # convergence criterion (e.g. routing and key metrics return to target).
+        # Until that criterion is configured, AT must remain N/A rather than
+        # reporting a misleading proxy as the requested metric.
+        notes.append("AT=N/A: phase changes are marked, but no predefined adaptation/convergence criterion is configured")
+        notes.append("RT=N/A: no controlled backend-failure injection and recovery criterion configured")
+        notes.append("SPR counts successful requests within the per-request latency limit; sla_pass additionally checks the window error-rate limit")
+        notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)
         return row
 
@@ -443,28 +506,11 @@ class Runner:
                     rows.append(self.row(s, arch, variant, run_id, rep, seed, idx,
                                          {"name": "drain", "target_rps": 0}, a, a+1, events, samples, finish["skipped"]))
                     idx += 1
-                accounted = sum(int(r["total_requests"]) for r in rows)
-                if accounted != len(measured_requests):
-                    # Give enough timing information to diagnose any genuinely
-                    # unaccounted request instead of failing with only two counts.
-                    first_start = phases[0]["started_at"]
-                    covered_last_end = max(
-                        last_end,
-                        max(
-                            (e["completed_at"] for e in measured_requests),
-                            default=last_end
-                        )
-                    )
-                    outside = [
-                        e for e in measured_requests
-                        if e.get("completed_at") is None
-                        or e["completed_at"] < first_start
-                        or e["completed_at"] >= covered_last_end + 1e-9
-                    ]
+                accounted_sent = sum(int(r["n_sent"]) for r in rows)
+                if accounted_sent != len(measured_requests):
                     raise RuntimeError(
-                        "Lost request accounting after contiguous-window repair: "
-                        f"completed {accounted}/{len(measured_requests)}; "
-                        f"outside_timeline={len(outside)}"
+                        f"Lost sent-request accounting: window cohorts={accounted_sent}, "
+                        f"generator events={len(measured_requests)}"
                     )
                 if finish["skipped"]:
                     print(f"[WARN] {finish['skipped']} missed scheduling slots; actual load below target")
