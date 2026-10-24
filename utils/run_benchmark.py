@@ -498,7 +498,7 @@ class Runner:
                     print(f"[WARN] {finish['skipped']} missed scheduling slots; actual load below target")
                 if any("invalid experiment window" in r["notes"] for r in rows):
                     print("[WARN] Some metric windows invalid; inspect notes column")
-                with self.out.open("a", newline="", encoding="utf-8-sig") as file:
+                with self.out.open("a", newline="", encoding="utf-8") as file:
                     csv.DictWriter(file, fieldnames=CSV_COLUMNS).writerows(rows)
                 print(f"[RUN] {run_id}: {len(rows)} windows, {len(measured_requests)} completed, {finish['skipped']} skipped")
                 return len(rows)
@@ -550,7 +550,7 @@ class Runner:
             if reader.fieldnames != CSV_COLUMNS:
                 raise ValueError("Cannot resume: existing CSV schema is incompatible.")
             for row in reader:
-                run_id = row.get("run_id", "")
+                run_id = (row.get("run_id") or "").lstrip("\ufeff")
                 if run_id:
                     by_run_id.setdefault(run_id, []).append(row)
 
