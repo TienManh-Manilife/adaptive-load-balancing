@@ -68,6 +68,26 @@ class BenchmarkMetricTests(unittest.TestCase):
         self.assertEqual(row["n_completed"], 0)
         self.assertEqual(row["n_unresolved"], 1)
         self.assertEqual(row["unresolved_rate_pct"], 100.0)
+        self.assertEqual(row["n_sla_evaluated"], 0)
+        self.assertEqual(row["n_sla_pass"], 0)
+        self.assertEqual(row["sla_pass_rate_pct"], "N/A")
+
+    def test_late_completion_stays_in_its_scheduled_window(self):
+        t = self.start
+        events = [
+            {"type": "slot", "phase_sent": "steady", "scheduled_at": t + .1, "sent": True},
+            {"type": "request", "phase_sent": "steady", "scheduled_at": t + .1,
+             "sent_at": t + .1, "completed_at": t + 2.0, "latency_ms": 1900,
+             "ok": True, "server_id": "C", "processing_time_ms": 1900},
+        ]
+        samples = [(t + .2, {sid: {} for sid in "ABC"})]
+        row = self.runner.row(self.scenario, "basic", "RR", "run", 1, 1, 1,
+                              self.phase, t, t + 1, events, samples, 0)
+        self.assertEqual(row["n_sent"], 1)
+        self.assertEqual(row["n_completed"], 1)
+        self.assertEqual(row["n_unresolved"], 0)
+        self.assertEqual(row["n_sla_evaluated"], 1)
+        self.assertEqual(row["n_sla_pass"], 0)
 
     def test_parser_accepts_skipped_note_written_by_runner(self):
         self.assertEqual(SKIPPED_RE.search("generator_skipped_slots=7").group(1), "7")

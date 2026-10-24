@@ -1,9 +1,9 @@
 """Independent, multi-architecture benchmark for the Cloud_AI project.
 
-Original 57-column CSV schema and scenarios.txt are preserved. Traffic is
-sent by utils.load_generator in another process directly to the selected
-architecture; backend metrics are sampled directly from A/B/C, never inferred
-from Basic Gateway's request counters for Nginx/HAProxy.
+The current 91-column CSV schema and scenarios.txt are validated explicitly.
+Traffic is sent by utils.load_generator in another process directly to the
+selected architecture; backend metrics are sampled directly from A/B/C, never
+inferred from Basic Gateway's request counters for Nginx/HAProxy.
 """
 from __future__ import annotations
 
@@ -294,8 +294,8 @@ class Runner:
         p95_limit = float(s.get("sla_p95_limit_ms", 300))
         error_limit = float(s.get("sla_error_limit_pct", 1))
         n_success, n_failed = len(success), len(failed)
-        # If a sent request has no completion event by the end of the run/window,
-        # it remains unresolved instead of disappearing from the denominator.
+        # SLA is evaluated only for requests with a terminal result. Failed
+        # requests are evaluated and fail SLA; unresolved requests are excluded.
         sla_pass_events = [e for e in success if e.get("latency_ms") is not None and float(e["latency_ms"]) <= p95_limit]
         n_sla_pass = len(sla_pass_events)
         row.update(
@@ -317,8 +317,8 @@ class Runner:
             completion_rate_pct=round(n_completed / n_sent * 100, 4) if n_sent else "N/A",
             success_rate_pct=round(n_success / n_sent * 100, 4) if n_sent else "N/A",
             unresolved_rate_pct=round(n_unresolved / n_sent * 100, 4) if n_sent else "N/A",
-            n_sla_evaluated=n_sent, n_sla_pass=n_sla_pass,
-            sla_pass_rate_pct=round(n_sla_pass / n_sent * 100, 4) if n_sent else "N/A",
+            n_sla_evaluated=n_completed, n_sla_pass=n_sla_pass,
+            sla_pass_rate_pct=round(n_sla_pass / n_completed * 100, 4) if n_completed else "N/A",
             adaptation_time_ms="N/A", recovery_time_ms="N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
             controller_policy="active_connections_spread_v1" if s.get("baseline") == "ALB-MTT" else "",
@@ -409,7 +409,7 @@ class Runner:
         # reporting a misleading proxy as the requested metric.
         notes.append("AT=N/A: phase changes are marked, but no predefined adaptation/convergence criterion is configured")
         notes.append("RT=N/A: no controlled backend-failure injection and recovery criterion configured")
-        notes.append("SPR counts successful requests within the per-request latency limit; sla_pass additionally checks the window error-rate limit")
+        notes.append("SPR evaluates completed requests; failed requests and unresolved requests do not pass SLA; sla_pass additionally checks the window error-rate limit")
         notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)
         return row
@@ -462,23 +462,12 @@ class Runner:
                     raise RuntimeError("No backend metric samples")
                 rows, idx = [], 1
 
-                # Build a contiguous measurement timeline.
-                #
-                # The load generator may introduce a tiny scheduling gap between two
-                # consecutive phases (especially in long ramp/wave scenarios).  The
-                # old code used started_at + configured duration for every phase, so
-                # requests completing inside such inter-phase gaps were not assigned
-                # to any CSV window and triggered "Lost request accounting".
-                #
-                # For every phase except the last one, use the next phase's actual
-                # started_at as the current phase's effective end. This makes adjacent
-                # measurement windows contiguous without overlapping them.
-                for phase_idx, ph in enumerate(phases):
+                # Use configured phase durations for deterministic window counts.
+                # Requests are assigned by their scheduled slot, so a scheduling
+                # gap between phases cannot lose request accounting.
+                for ph in phases:
                     start = ph["started_at"]
-                    if phase_idx + 1 < len(phases):
-                        end = phases[phase_idx + 1]["started_at"]
-                    else:
-                        end = ph["started_at"] + ph["duration"]
+                    end = ph["started_at"] + ph["duration"]
 
                     if end <= start:
                         raise RuntimeError(
@@ -499,13 +488,6 @@ class Runner:
                         )
                         idx += 1
 
-                last_end = phases[-1]["started_at"] + phases[-1]["duration"]
-                latest = max((e["completed_at"] for e in measured_requests), default=last_end)
-                for w in range(math.ceil(max(0, latest-last_end))):
-                    a = last_end + w
-                    rows.append(self.row(s, arch, variant, run_id, rep, seed, idx,
-                                         {"name": "drain", "target_rps": 0}, a, a+1, events, samples, finish["skipped"]))
-                    idx += 1
                 accounted_sent = sum(int(r["n_sent"]) for r in rows)
                 if accounted_sent != len(measured_requests):
                     raise RuntimeError(
