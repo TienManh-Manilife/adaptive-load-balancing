@@ -56,39 +56,33 @@ Thiết kế một kiến trúc tự động cân bằng tải tự thích nghi.
 CVDHDCNTT/
 ├── README.md
 ├── .gitignore
+├── .dockerignore
+├── compose.yaml
+├── Dockerfile
 ├── requirements.txt
-├── check_benchmark.txt
-├── task.txt
 ├── backend_servers/
 │   └── server.py                 # Dịch vụ backend
+├── haproxy/
+│   └── haproxy.conf              #
+├── nginx/
+│   └── nginx.conf                #
 ├── gateway/
 │   ├── app.py                    # API gateway và dashboard
 │   ├── balancer.py               # Thuật toán cân bằng tải
 │   ├── policy.py                 # Chính sách heuristic RR/LCS
 │   └── static/
 │       └── index.html            # Giao diện dashboard
-├── results/
-│   ├── benchmark_all_no_ai.csv   # Dữ liệu benchmark đầu vào
-│   └── evaluation_v2/            # Báo cáo phân tích V2
-│       ├── benchmark_summary.csv
-│       ├── benchmark_scenario_summary.csv
-│       ├── benchmark_run_summary.csv
-│       ├── benchmark_phase_summary.csv
-│       ├── benchmark_architecture_summary.csv
-│       ├── benchmark_evaluation.json
-│       ├── benchmark_evaluation_report.md
-│       └── benchmark_evaluation_report.html
+├── results/                      # Folder kết quả
 ├── scripts/
 │   ├── run_backends.py           # Khởi chạy các backend
 │   ├── run_gateway.py            # Khởi chạy gateway
-│   └── run_local.py              # Khởi chạy môi trường local - Web dashboard
+│   └── run_web_dashboard.py      # Khởi chạy Web dashboard
 └── utils/
     ├── load_generator.py         # Tạo tải HTTP cho benchmark
-    ├── merge_benchmarks.py       # Gộp CSV benchmark cùng schema, phát hiện cửa sổ trùng
     ├── parse_and_evaluate.py     # Phân tích và xuất báo cáo benchmark
-    ├── prepare_training_data.py  # Lọc dữ liệu benchmark và tạo nhãn run-level
-    ├── run_benchmark.py          # Chạy benchmark mới
-    ├── run_benchmark_resume.py   # File benchmark đã chạy nhưng bị dừng, thì tiếp tục chạy file này.
+    ├── run_benchmark.py          # Chạy benchmark
+    ├── scoring.py                #
+    ├── scenarios.txt             #
     └── scenarios.txt             # Cấu hình kịch bản benchmark
 ```
 
