@@ -1,3 +1,4 @@
+
 services:
   backends:
     build: .
@@ -13,7 +14,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2).read(); urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2).read(); urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2).read()"
+        - "import urllib.request; [urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=2).read() for p in (8001, 8002, 8003)]"
       interval: 5s
       timeout: 3s
       retries: 20
@@ -39,9 +40,41 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/algorithm', timeout=2).read()"
+        - "urllib.request.urlopen('http://127.0.0.1:8000/algorithm', timeout=2).read()"
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 10s
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:stable
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      backends:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  haproxy:
+    image: haproxy:3.2
+    ports:
+      - "8081:80"
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      backends:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     restart: unless-stopped
