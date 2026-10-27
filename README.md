@@ -97,16 +97,15 @@ CVDHDCNTT/
 Đảm bảo đã cài thư viện từ requirements.txt
 
 ```
-Bước 1: Chạy 2 file run_backends.py và run_gateway.py
-Bước 2: Tùy mục tiêu mà chạy tiếp:
-    - Nếu muốn vào web dashboard thì chạy file run_local.py
-    - Nếu muốn thực hiện benchmark thì run_benchmark.py hoặc run_benchmark_resume.py
-    Chạy 5 baseline + heuristic + hybrid RR/LCS: python utils/run_benchmark.py --architecture basic --output results/basic_routing_comparison.csv
-    Chỉ so sánh heuristic và chia tải: python utils/run_benchmark.py --architecture basic --algorithms adaptive_rr_lcs,hybrid_rr_lcs --scenario steady_basic_light_30 --output results/routing_smoke.csv
-    Gộp benchmark cũ và mới: python utils/merge_benchmarks.py results/benchmark_all_no_ai.csv results/week5_routing_benchmark.csv --output results/week5_benchmark_combined.csv
-    Đang chạy dở thì tiếp tục: python utils/run_benchmark_resume.py --architecture all --output results/benchmark_all_no_ai.csv --resume
-    <Chú ý tên file output>
-    - Chạy bộ phân tích: python utils/parse_and_evaluate.py --input results/basic_routing_comparison.csv --output-dir results/evaluation_routing
+Máy đã cài docker desktop.
+
+Bước 1: docker compose up -d --build
+    Đảm bảo đã chạy hết. Có thể kiểm tra bằng lệnh: docker compose ps.
+    Chạy đủ sẽ hiện 4 Image: cvdhdcntt-backends, cvdhdcntt-gateway, haproxy:3.2, nginx:stable
+
+Bước 2:
+    - Nếu muốn mở web dashboard:    python scripts/run_web_dashboard.py
+    - Nếu muốn chạy benchmark:      python scripts/run_benchmark.py
 ```
 
 ###### Last update: 17/10/2026
