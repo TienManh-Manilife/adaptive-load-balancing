@@ -1,0 +1,84 @@
+services:
+  backends:
+    build: .
+    command: ["python", "scripts/run_backends.py"]
+    environment:
+      BACKEND_BIND_HOST: "0.0.0.0"
+    expose:
+      - "8001"
+      - "8002"
+      - "8003"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2).read(); urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2).read(); urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    command: ["python", "scripts/run_gateway.py"]
+    environment:
+      GATEWAY_URL: "http://gateway:8000"
+      SELF_URL: "http://gateway:8000"
+      BACKEND_A_URL: "http://backends:8001"
+      BACKEND_B_URL: "http://backends:8002"
+      BACKEND_C_URL: "http://backends:8003"
+    ports:
+      - "8000:8000"
+    depends_on:
+      backends:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/algorithm', timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  benchmark:
+    build: .
+    profiles: ["benchmark"]
+    command:
+      - python
+      - utils/run_benchmark.py
+      - --architecture
+      - basic
+      - --scenario
+      - rr_low,alb_mtt_low
+      - --gateway-url
+      - http://gateway:8000
+      - --backend-a-url
+      - http://backends:8001
+      - --backend-b-url
+      - http://backends:8002
+      - --backend-c-url
+      - http://backends:8003
+      - --duration
+      - "5"
+      - --warmup
+      - "1"
+      - --cooldown
+      - "1"
+      - --repeat
+      - "1"
+      - --output
+      - /results/results_benchmark.csv
+    volumes:
+      - ./results:/results
+    depends_on:
+      backends:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    restart: "no"
