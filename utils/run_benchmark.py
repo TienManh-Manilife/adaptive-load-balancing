@@ -53,8 +53,8 @@ assert len(CSV_COLUMNS) == 91
 
 DEFAULT_URLS = {
     "basic": "http://127.0.0.1:8000",
-    "nginx": "http://127.0.0.1:18080",
-    "haproxy": "http://127.0.0.1:18081",
+    "nginx": "http://127.0.0.1:8080",
+    "haproxy": "http://127.0.0.1:8081",
 }
 
 
