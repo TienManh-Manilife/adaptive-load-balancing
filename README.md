@@ -86,7 +86,7 @@ CVDHDCNTT/
     └── scenarios.txt             # Cấu hình kịch bản benchmark
 ```
 
-## Chạy chương trình (Chưa cập nhật)
+## Chạy chương trình
 
 Đảm bảo đã cài thư viện từ requirements.txt
 
@@ -99,7 +99,7 @@ Bước 1: docker compose up -d --build
 
 Bước 2:
     - Nếu muốn mở web dashboard:    python scripts/run_web_dashboard.py
-    - Nếu muốn chạy benchmark:      python scripts/run_benchmark.py
+    - Nếu muốn chạy benchmark:      python utils/run_benchmark.py
 ```
 
-###### Last update: 17/10/2026
+###### Last update: 10/11/2026
