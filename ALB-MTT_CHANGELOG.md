@@ -5,6 +5,7 @@ Policy version: `multi_metric_adaptive_wrr_v1`
 ## Runtime inputs
 
 Per backend:
+
 - `cpu_ba`: cgroup CPU utilization percentage.
 - `ram_usage_pct`: cgroup RAM utilization percentage when a finite cgroup memory limit is available.
 - `arpb`: active requests reported by the backend.
@@ -13,6 +14,7 @@ Per backend:
 - `online` and `metrics_age_s`: health and telemetry freshness.
 
 Global signals:
+
 - `l_95`: global P95 latency.
 - `er`: global error percentage.
 
@@ -30,13 +32,13 @@ Each component is normalized to `[0, 1]`:
 
 Each component is capped at 1. The weighted score uses the following default weights, renormalized over available components:
 
-| Component | Weight |
-|---|---:|
-| CPU | 0.30 |
-| RAM | 0.15 |
-| Active requests | 0.25 |
-| Latency | 0.20 |
-| Error rate | 0.10 |
+| Component       | Weight |
+| --------------- | -----: |
+| CPU             |   0.30 |
+| RAM             |   0.15 |
+| Active requests |   0.25 |
+| Latency         |   0.20 |
+| Error rate      |   0.10 |
 
 Higher score means a more loaded or degraded backend.
 

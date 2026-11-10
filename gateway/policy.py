@@ -15,11 +15,11 @@ class AdaptivePolicy:
 
     POLICY_VERSION = "multi_metric_adaptive_wrr_v1"
     METRIC_WEIGHTS = {
-        "cpu": 0.30,
-        "ram": 0.15,
-        "active": 0.25,
-        "latency": 0.20,
-        "error": 0.10,
+        "cpu": 0.10,
+        "ram": 0.10,
+        "active": 0.20,
+        "latency": 0.40,
+        "error": 0.20,
     }
 
     def __init__(
