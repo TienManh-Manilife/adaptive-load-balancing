@@ -38,17 +38,16 @@ BASELINE_ALGORITHM = {
     "LC": "least_connections",
     "LRT": "least_response_time",
     "WRR": "weighted_round_robin",
-    # Uses the project's existing adaptive RR/LCS policy. This does not invent
-    # a separate algorithm implementation; it labels that implemented baseline ALB-MTT.
-    "ALB-MTT": "adaptive_rr_lcs",
+    # ALB-MTT is controlled by the Gateway's multi-metric adaptive policy.
+    "ALB-MTT": "alb_mtt",
 }
 BASELINE_VARIANT = {
     "RR": "RR", "R": "R", "LC": "LC", "LRT": "LRT", "WRR": "WRR",
     "NginX": "NginX", "HAProxy": "HAProxy", "ALB-MTT": "ALB-MTT",
 }
 WORKLOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up"]
-BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "adaptive_rr_lcs", "hybrid_rr_lcs"]
-CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_ram_mb server_a_ram_avg_mb server_a_ram_max_mb server_a_active_requests server_a_active_requests_avg server_a_active_requests_max server_a_avg_processing_ms server_a_request_count server_a_error_count server_a_request_share_pct server_b_rps server_b_cpu_pct server_b_ram_pct server_b_ram_mb server_b_ram_avg_mb server_b_ram_max_mb server_b_active_requests server_b_active_requests_avg server_b_active_requests_max server_b_avg_processing_ms server_b_request_count server_b_error_count server_b_request_share_pct server_c_rps server_c_cpu_pct server_c_ram_pct server_c_ram_mb server_c_ram_avg_mb server_c_ram_max_mb server_c_active_requests server_c_active_requests_avg server_c_active_requests_max server_c_avg_processing_ms server_c_request_count server_c_error_count server_c_request_share_pct system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct load_imbalance_cv n_sent n_planned n_success n_failed n_completed n_unresolved n_skipped completion_rate_pct success_rate_pct unresolved_rate_pct n_sla_evaluated n_sla_pass sla_pass_rate_pct adaptation_time_ms recovery_time_ms sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
+BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "alb_mtt", "hybrid_rr_lcs"]
+CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_ram_mb server_a_ram_avg_mb server_a_ram_max_mb server_a_active_requests server_a_active_requests_avg server_a_active_requests_max server_a_avg_processing_ms server_a_request_count server_a_error_count server_a_request_share_pct server_b_rps server_b_cpu_pct server_b_ram_pct server_b_ram_mb server_b_ram_avg_mb server_b_ram_max_mb server_b_active_requests server_b_active_requests_avg server_b_active_requests_max server_b_avg_processing_ms server_b_request_count server_b_error_count server_b_request_share_pct server_c_rps server_c_cpu_pct server_c_ram_pct server_c_ram_mb server_c_ram_avg_mb server_c_ram_max_mb server_c_active_requests server_c_active_requests_avg server_c_active_requests_max server_c_avg_processing_ms	server_c_request_count	server_c_error_count	server_c_request_share_pct system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct load_imbalance_cv n_sent n_planned n_success n_failed n_completed n_unresolved n_skipped completion_rate_pct success_rate_pct unresolved_rate_pct n_sla_evaluated n_sla_pass sla_pass_rate_pct adaptation_time_ms recovery_time_ms sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
 assert len(CSV_COLUMNS) == 91
 
 DEFAULT_URLS = {
@@ -227,7 +226,7 @@ class Runner:
             else:
                 raise RuntimeError("Gateway did not drain before benchmark")
             self.post_gateway("/experiment/reset")
-            if algo == "adaptive_rr_lcs":
+            if algo == "alb_mtt":
                 actual = self.post_gateway("/algorithm/round_robin")
                 if actual.get("current_algorithm") != "round_robin":
                     raise RuntimeError(f"Could not set adaptive starting algorithm: {actual}")
@@ -321,21 +320,31 @@ class Runner:
             sla_pass_rate_pct=round(n_sla_pass / n_completed * 100, 4) if n_completed else "N/A",
             adaptation_time_ms="N/A", recovery_time_ms="N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
-            controller_policy="active_connections_spread_v1" if s.get("baseline") == "ALB-MTT" else "",
+            controller_policy="multi_metric_adaptive_wrr_v1" if s.get("baseline") == "ALB-MTT" else "",
             selected_action="", notes=""
         )
         if s.get("baseline") == "ALB-MTT":
-            actions, algorithms = [], []
+            actions, algorithms, targets = [], [], []
             for event in completed:
                 action = event.get("policy_action")
-                if isinstance(action, dict) and action.get("action") and action["action"] not in actions:
-                    actions.append(action["action"])
+                if isinstance(action, dict):
+                    action_name = action.get("action")
+                    if action_name and action_name not in actions:
+                        actions.append(action_name)
+                    target = action.get("target_algorithm")
+                    if target and target not in targets:
+                        targets.append(target)
                 selected = event.get("routing_algorithm", "")
                 if selected and selected not in algorithms:
                     algorithms.append(selected)
             row["selected_action"] = ";".join(actions)
+            note_parts = []
             if algorithms:
-                row["notes"] = "algorithms=" + ",".join(algorithms)
+                note_parts.append("algorithms=" + ",".join(algorithms))
+            if targets:
+                note_parts.append("target_algorithms=" + ",".join(targets))
+            if note_parts:
+                row["notes"] = ";".join(note_parts)
         elif s.get("baseline") == "HYBRID":
             counts = {}
             for event in completed:
@@ -345,7 +354,7 @@ class Runner:
             row["selected_action"] = ";".join(f"{k}={v}" for k, v in sorted(counts.items()))
 
         identified_routed_total = sum(1 for e in requests if e.get("server_id") in ("A", "B", "C"))
-        routed_counts, cpu_values, ram_values = [], [], []
+        routed_counts, cpu_values, ram_values, ram_pct_values = [], [], [], []
         for sid in "ABC":
             prefix = f"server_{sid.lower()}_"
             info = snap.get(sid, {}) if isinstance(snap, dict) else {}
@@ -355,11 +364,12 @@ class Runner:
             row[prefix + "request_count"] = routed
             row[prefix + "error_count"] = sum(1 for e in failed if e.get("server_id") == sid)
             row[prefix + "request_share_pct"] = round(routed / identified_routed_total * 100, 4) if identified_routed_total else "N/A"
-            cpu_samples, ram_samples, active_samples, proc_samples = [], [], [], []
+            cpu_samples, ram_samples, ram_pct_samples, active_samples, proc_samples = [], [], [], [], []
             for _, sample in in_window_samples:
                 metric = sample.get(sid, {}) if isinstance(sample, dict) else {}
                 if metric.get("cpu_ba") is not None: cpu_samples.append(float(metric["cpu_ba"]))
                 if metric.get("ram_ba_mb") is not None: ram_samples.append(float(metric["ram_ba_mb"]))
+                if metric.get("ram_usage_pct") is not None: ram_pct_samples.append(float(metric["ram_usage_pct"]))
                 if metric.get("arpb") is not None: active_samples.append(float(metric["arpb"]))
             # Processing time is collected from actual completed responses, not
             # from a non-existent /metrics field.
@@ -367,11 +377,13 @@ class Runner:
                             if e.get("server_id") == sid and e.get("processing_time_ms") is not None]
             if not cpu_samples and info.get("cpu_ba") is not None: cpu_samples = [float(info["cpu_ba"])]
             if not ram_samples and info.get("ram_ba_mb") is not None: ram_samples = [float(info["ram_ba_mb"])]
+            if not ram_pct_samples and info.get("ram_usage_pct") is not None: ram_pct_samples = [float(info["ram_usage_pct"])]
             if not active_samples and info.get("arpb") is not None: active_samples = [float(info["arpb"])]
             cpu = statistics.fmean(cpu_samples) if cpu_samples else None
             ram_avg = statistics.fmean(ram_samples) if ram_samples else None
             row[prefix + "cpu_pct"] = round(cpu, 3) if cpu is not None else "N/A"
-            row[prefix + "ram_pct"] = "N/A"
+            ram_pct = statistics.fmean(ram_pct_samples) if ram_pct_samples else None
+            row[prefix + "ram_pct"] = round(ram_pct, 3) if ram_pct is not None else "N/A"
             row[prefix + "ram_mb"] = round(float(info["ram_ba_mb"]), 3) if info.get("ram_ba_mb") is not None else "N/A"
             row[prefix + "ram_avg_mb"] = round(ram_avg, 3) if ram_avg is not None else "N/A"
             row[prefix + "ram_max_mb"] = round(max(ram_samples), 3) if ram_samples else "N/A"
@@ -381,9 +393,10 @@ class Runner:
             row[prefix + "avg_processing_ms"] = round(statistics.fmean(proc_samples), 3) if proc_samples else "N/A"
             if cpu is not None: cpu_values.append(cpu)
             if ram_avg is not None: ram_values.append(ram_avg)
+            if ram_pct is not None: ram_pct_values.append(ram_pct)
 
         row["system_cpu_avg_pct"] = round(statistics.fmean(cpu_values), 3) if cpu_values else "N/A"
-        row["system_ram_avg_pct"] = "N/A"
+        row["system_ram_avg_pct"] = round(statistics.fmean(ram_pct_values), 3) if ram_pct_values else "N/A"
         row["request_imbalance_pct"] = round((max(routed_counts)-min(routed_counts))/(sum(routed_counts)/3)*100, 3) if sum(routed_counts) else "N/A"
         mean_routed = statistics.fmean(routed_counts) if routed_counts else 0
         row["load_imbalance_cv"] = round(statistics.pstdev(routed_counts)/mean_routed, 6) if mean_routed else "N/A"

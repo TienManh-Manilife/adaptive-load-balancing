@@ -43,9 +43,11 @@ def _container_metrics():
     global _last_cgroup_cpu, _last_cgroup_wall
     cpu_stat = _read_text("/sys/fs/cgroup/cpu.stat")
     memory_current = _read_text("/sys/fs/cgroup/memory.current")
+    memory_max = _read_text("/sys/fs/cgroup/memory.max")
     cpu_max = _read_text("/sys/fs/cgroup/cpu.max")
     if cpu_stat is None or memory_current is None:
-        return {"cpu_pct": None, "ram_mb": None, "available": False}
+        return {"cpu_pct": None, "ram_mb": None, "ram_limit_mb": None,
+                "ram_usage_pct": None, "available": False}
 
     stat = {}
     for line in cpu_stat.splitlines():
@@ -76,10 +78,28 @@ def _container_metrics():
                 cpu_pct = min(100.0, delta_cpu_seconds / (elapsed * available_cpus) * 100.0)
     _last_cgroup_cpu, _last_cgroup_wall = usage_usec, now
     try:
-        ram_mb = int(memory_current) / (1024 * 1024)
+        ram_bytes = int(memory_current)
+        ram_mb = ram_bytes / (1024 * 1024)
     except ValueError:
+        ram_bytes = None
         ram_mb = None
-    return {"cpu_pct": cpu_pct, "ram_mb": ram_mb, "available": True}
+    try:
+        ram_limit_bytes = int(memory_max) if memory_max and memory_max != "max" else None
+    except ValueError:
+        ram_limit_bytes = None
+    ram_limit_mb = ram_limit_bytes / (1024 * 1024) if ram_limit_bytes else None
+    ram_usage_pct = (
+        min(100.0, ram_bytes / ram_limit_bytes * 100.0)
+        if ram_bytes is not None and ram_limit_bytes and ram_limit_bytes > 0
+        else None
+    )
+    return {
+        "cpu_pct": cpu_pct,
+        "ram_mb": ram_mb,
+        "ram_limit_mb": ram_limit_mb,
+        "ram_usage_pct": ram_usage_pct,
+        "available": True,
+    }
 
 
 class WorkRequest(BaseModel):
@@ -175,6 +195,8 @@ def get_metrics():
         # They are None outside a readable cgroup-v2 container, not process proxies.
         "cpu_ba": round(container["cpu_pct"], 2) if container["cpu_pct"] is not None else None,
         "ram_ba_mb": round(container["ram_mb"], 2) if container["ram_mb"] is not None else None,
+        "ram_limit_mb": round(container["ram_limit_mb"], 2) if container["ram_limit_mb"] is not None else None,
+        "ram_usage_pct": round(container["ram_usage_pct"], 2) if container["ram_usage_pct"] is not None else None,
         "container_metrics_available": container["available"],
         "process_cpu_pct": round(process.cpu_percent(interval=None), 2),
         "process_ram_mb": round(memory_info.rss / (1024 * 1024), 2),

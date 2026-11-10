@@ -58,11 +58,15 @@ class LoadBalancer:
         -------
         bool  True nếu có ít nhất một weight > 0, False nếu tất cả = 0.
         """
+        updated = dict(self._wrr_weights)
         for backend, w in weights.items():
-            if backend in self._wrr_weights:
-                self._wrr_weights[backend] = max(0, int(w))
-        # Reset current weights khi config thay đổi
-        self._wrr_current = {b: 0 for b in self.backends}
+            if backend in updated:
+                updated[backend] = max(0, int(w))
+        # Preserve Smooth-WRR phase when a sampler repeats the same weights.
+        # Reset only when the effective configuration actually changes.
+        if updated != self._wrr_weights:
+            self._wrr_weights = updated
+            self._wrr_current = {b: 0 for b in self.backends}
         return any(v > 0 for v in self._wrr_weights.values())
 
     def get_weights(self) -> Dict[str, int]:

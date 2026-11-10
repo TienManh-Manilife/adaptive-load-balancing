@@ -194,6 +194,12 @@ def server_snapshot(server_id: str, now: Optional[float] = None) -> dict:
         "active_requests": active_value,
         "cpu_ba": round(float(cpu), 1) if cpu is not None else None,
         "ram_ba": round(float(ram_mb), 2) if ram_mb is not None else None,
+        "ram_limit_mb": _extract_number(metrics, "ram_limit_mb"),
+        "ram_usage_pct": _extract_number(metrics, "ram_usage_pct"),
+        "metrics_age_s": (
+            round(max(0.0, now - float(remote["last_updated"])), 3)
+            if remote.get("last_updated") is not None else None
+        ),
         "totals": dict(server_totals[server_id]),
         "backend_metrics": metrics,
     }
@@ -247,15 +253,30 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
 
 # Routing integration point for Person 3
 # ---------------------------------------------------------------------------
+def _apply_policy_decision(global_metrics: Optional[dict] = None) -> None:
+    """Evaluate the latest sampled telemetry and apply its routing controls."""
+    if not policy.enabled:
+        return
+    previous_samples = policy.decisions
+    backend_metrics = {sid: server_snapshot(sid) for sid in BACKENDS}
+    policy.observe(backend_metrics, global_metrics or _event_metrics(request_events))
+    if policy.decisions == previous_samples:
+        return
+
+    decision = dict(policy.last_decision)
+    policy_events.append({"at": time.time(), **decision})
+    if decision.get("weights"):
+        lb.set_weights(decision["weights"])
+    if policy.current_algorithm in lb.VALID_ALGORITHMS:
+        lb.set_algorithm(policy.current_algorithm)
+    if decision.get("action") == "switch" and adaptation_state.get("change_at") is not None:
+        adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
+        adaptation_state["change_at"] = None
+
+
 def select_backend() -> str:
-    if policy.enabled:
-        previous_samples = policy.decisions
-        policy.observe(lb.active_conns)
-        if policy.decisions != previous_samples:
-            policy_events.append({"at": time.time(), **dict(policy.last_decision)})
-            if policy.last_decision.get("action") == "switch" and adaptation_state.get("change_at") is not None:
-                adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
-                adaptation_state["change_at"] = None
+    # Policy decisions are refreshed by the 1-second sampler, not per request.
+    if policy.enabled and policy.current_algorithm in lb.VALID_ALGORITHMS:
         lb.set_algorithm(policy.current_algorithm)
     return lb.select(server_remote_metrics)
 
@@ -451,6 +472,15 @@ async def startup_tasks():
                     return_exceptions=True,
                 )
                 snap = metrics_snapshot(include_history=False)
+                _apply_policy_decision({
+                    "l_avg": snap.get("l_avg"),
+                    "l_95": snap.get("l_95"),
+                    "l_99": snap.get("l_99"),
+                    "er": snap.get("er"),
+                    "tp": snap.get("tp"),
+                    "spr": snap.get("spr"),
+                    "li": snap.get("li"),
+                })
                 metric_history.append({
                     "t": snap["timestamp"],
                     "throughput": snap["tp"],
@@ -730,9 +760,11 @@ async def reset_experiment():
         server_active_requests[server_id] = 0
         server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
     lb.reset_stats()
+    # Every benchmark repetition starts with equal WRR weights so a previous
+    # ALB-MTT run cannot leak its learned distribution into another baseline.
+    lb.set_weights({server_id: 1 for server_id in BACKENDS})
     adaptation_state.update({"change_at": None, "failure_at": None, "last_at": None, "last_rt": None})
-    policy.set_enabled(False)
-    policy.current_algorithm = "round_robin"
+    policy.reset()
 
     load_state.update({
         "running": False,
