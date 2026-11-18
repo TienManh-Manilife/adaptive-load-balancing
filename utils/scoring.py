@@ -7,9 +7,10 @@ Quy ước
 -------
 - Điểm chuẩn hóa: 0 = kém nhất, 100 = tốt nhất.
 - Mỗi metric có "chiều" rõ ràng:
-    + "lower_is_better"  (latency, error rate, CPU, RAM, imbalance)
+    + "lower_is_better"  (latency, error rate, CPU, RAM, imbalance, AT, RT)
     + "higher_is_better" (throughput, SLA compliance rate)
-- Trọng số mặc định dựa trên ưu tiên SLA > Hiệu năng > Cân bằng tải > Tài nguyên.
+- Trọng số mặc định bao gồm SLA, hiệu năng, cân bằng tải, tài nguyên,
+  khả năng thích nghi (AT) và phục hồi (RT).
 - Rerank chỉ so sánh các kết quả cùng điều kiện benchmark
   (scenario_family, workload, target_rps).
 """
@@ -123,6 +124,26 @@ METRIC_DEFINITIONS: List[Dict[str, Any]] = [
         ),
     },
     {
+        "name": "adaptation_time_ms",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 10000.0,
+        "explanation": (
+            "Thời gian từ lúc workload chuyển phase đến khi Policy giữ ổn định "
+            "quyết định algorithm/weights qua ít nhất 3 mẫu liên tiếp."
+        ),
+    },
+    {
+        "name": "recovery_time_ms",
+        "direction": "lower_is_better",
+        "min_ref": 0.0,
+        "max_ref": 30000.0,
+        "explanation": (
+            "Thời gian từ lúc backend failure đến khi có ít nhất 5 request thành công liên tiếp "
+            "sau khi backend được khôi phục."
+        ),
+    },
+    {
         "name": "sla_compliance_rate_pct",
         "direction": "higher_is_better",
         "min_ref": 0.0,
@@ -149,31 +170,26 @@ DEFAULT_SLA_ERROR_LIMIT_PCT = 1.0
 # ---------------------------------------------------------------------------
 # Phân bổ dựa trên bốn nhóm ưu tiên:
 #
-# 1. SLA & Reliability (35%): error_rate (15%) + sla_compliance (20%)
-#    → SLA violation ảnh hưởng trực tiếp đến hợp đồng dịch vụ.
-#
-# 2. Hiệu năng / Latency (30%): avg_latency (12%) + p95 (10%) + p99 (8%)
-#    → Trải nghiệm người dùng cuối, tail latency quan trọng cho percentile SLA.
-#
-# 3. Throughput & Cân bằng tải (20%): throughput_ratio (12%) + imbalance (8%)
-#    → Khả năng phục vụ đủ tải và phân phối đều giữa các backend.
-#
-# 4. Tài nguyên (15%): cpu (8%) + ram (7%)
-#    → Headroom cho scale-up, không phải yếu tố chính trong SLA nhưng ảnh hưởng
-#      chi phí vận hành.
-#
-# Tổng = 100%. Trọng số có thể thay đổi qua tham số, không hard-code.
+# 1. SLA & Reliability (33%): error_rate (14%) + sla_compliance (19%).
+# 2. Hiệu năng / Latency (27%): avg_latency (11%) + p95 (9%) + p99 (7%).
+# 3. Throughput & Cân bằng tải (18%): throughput_ratio (11%) + imbalance (7%).
+# 4. Tài nguyên (13%): CPU (7%) + RAM (6%).
+# 5. Thích nghi & phục hồi (9%): AT (4.5%) + RT (4.5%).
+# Tổng = 100%. Metric N/A được loại khỏi mẫu số và các trọng số còn lại
+# được chuẩn hóa lại; cần ghi nhận coverage khi so sánh các kiến trúc.
 
 DEFAULT_WEIGHTS: Dict[str, float] = {
-    "avg_latency_ms": 0.12,
-    "mean_window_p95_ms": 0.10,
-    "mean_window_p99_ms": 0.08,
-    "error_rate_pct": 0.15,
-    "throughput_ratio": 0.12,
-    "cpu_pct": 0.08,
-    "ram_pct": 0.07,
-    "overall_request_imbalance_pct": 0.08,
-    "sla_compliance_rate_pct": 0.20,
+    "avg_latency_ms": 0.11,
+    "mean_window_p95_ms": 0.09,
+    "mean_window_p99_ms": 0.07,
+    "error_rate_pct": 0.14,
+    "throughput_ratio": 0.11,
+    "cpu_pct": 0.07,
+    "ram_pct": 0.06,
+    "overall_request_imbalance_pct": 0.07,
+    "sla_compliance_rate_pct": 0.19,
+    "adaptation_time_ms": 0.045,
+    "recovery_time_ms": 0.045,
 }
 
 
@@ -460,6 +476,16 @@ def rerank(entries: Sequence[Dict[str, Any]],
         result = dict(entry)
         result["normalized_scores"] = norm
         result["composite_score"] = score
+        effective_weights = weights if weights is not None else DEFAULT_WEIGHTS
+        total_configured_weight = sum(max(0.0, float(w)) for w in effective_weights.values())
+        available_weight = sum(
+            max(0.0, float(w)) for name, w in effective_weights.items()
+            if norm.get(name) is not None
+        )
+        result["score_coverage_pct"] = (
+            round(available_weight / total_configured_weight * 100.0, 2)
+            if total_configured_weight > 0 else None
+        )
         result["sla_status"] = _sla_status(entry)
         result["sla_eligible"] = result["sla_status"] is True
         result["comparison_group"] = "|".join(str(x) for x in _comparison_key(entry))
@@ -513,6 +539,7 @@ def print_default_weights() -> None:
         "Hiệu năng / Latency": ["avg_latency_ms", "mean_window_p95_ms", "mean_window_p99_ms"],
         "Throughput & Cân bằng tải": ["throughput_ratio", "overall_request_imbalance_pct"],
         "Tài nguyên": ["cpu_pct", "ram_pct"],
+        "Khả năng thích nghi & phục hồi": ["adaptation_time_ms", "recovery_time_ms"],
     }
     for group_name, metrics in groups.items():
         for m in metrics:

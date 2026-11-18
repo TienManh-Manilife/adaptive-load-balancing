@@ -99,7 +99,13 @@ load_state = {
 }
 
 
-adaptation_state = {"change_at": None, "failure_at": None, "last_at": None, "last_rt": None}
+adaptation_state = {
+    "change_at": None, "phase": None, "stable_signature": None,
+    "stable_samples": 0, "decision_count_at_start": 0,
+    "at_events": [], "failure_at": None,
+    "failed_backend": None, "recovery_started_at": None,
+    "recovery_stable_samples": 0, "rt_events": [],
+}
 
 
 class WorkRequest(BaseModel):
@@ -228,8 +234,12 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         "sla_latency_ms": SLA_LATENCY_MS,
         **global_metrics,
         "li": round(li, 4) if li is not None else None,
-        "at_seconds": adaptation_state.get("last_at"),
-        "rt_seconds": adaptation_state.get("last_rt"),
+        "at_seconds": (adaptation_state["at_events"][-1]["duration_ms"] / 1000.0
+                       if adaptation_state["at_events"] else None),
+        "rt_seconds": (adaptation_state["rt_events"][-1]["duration_ms"] / 1000.0
+                       if adaptation_state["rt_events"] else None),
+        "adaptation_events": list(adaptation_state["at_events"]),
+        "recovery_events": list(adaptation_state["rt_events"]),
         "active_requests": active_requests,
         "totals": {
             "n_sent": n_sent, "n_success": n_success, "n_failed": n_failed,
@@ -269,9 +279,105 @@ def _apply_policy_decision(global_metrics: Optional[dict] = None) -> None:
         lb.set_weights(decision["weights"])
     if policy.current_algorithm in lb.VALID_ALGORITHMS:
         lb.set_algorithm(policy.current_algorithm)
-    if decision.get("action") == "switch" and adaptation_state.get("change_at") is not None:
-        adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
+
+
+def _update_adaptation_stability() -> None:
+    started = adaptation_state.get("change_at")
+    if started is None or not policy.enabled:
+        return
+    if policy.decisions <= adaptation_state.get("decision_count_at_start", 0):
+        return
+    signature = (policy.current_algorithm, tuple(sorted(lb.get_weights().items())))
+    if signature == adaptation_state.get("stable_signature"):
+        adaptation_state["stable_samples"] += 1
+    else:
+        adaptation_state["stable_signature"] = signature
+        adaptation_state["stable_samples"] = 1
+    if adaptation_state["stable_samples"] >= 3:
+        completed = time.time()
+        adaptation_state["at_events"].append({
+            "phase": adaptation_state.get("phase"), "started_at": started,
+            "completed_at": completed, "duration_ms": round((completed-started)*1000, 3),
+            "algorithm": policy.current_algorithm, "weights": lb.get_weights(),
+            "stable_samples": adaptation_state["stable_samples"],
+        })
+        del adaptation_state["at_events"][:-100]
         adaptation_state["change_at"] = None
+        adaptation_state["phase"] = None
+        adaptation_state["stable_signature"] = None
+        adaptation_state["stable_samples"] = 0
+
+
+def _update_recovery_stability() -> None:
+    failure_started_at = adaptation_state.get("failure_at")
+    recovery_started_at = adaptation_state.get("recovery_started_at")
+    backend_id = adaptation_state.get("failed_backend")
+    if failure_started_at is None or recovery_started_at is None or backend_id is None:
+        return
+    backend = server_remote_metrics.get(backend_id, {})
+    now = time.time()
+    if now - float(recovery_started_at) > 30.0:
+        # Do not let an uncompleted benchmark recovery be completed by unrelated
+        # traffic much later.
+        adaptation_state["failed_backend"] = None
+        adaptation_state["failure_at"] = None
+        adaptation_state["recovery_started_at"] = None
+        adaptation_state["recovery_stable_samples"] = 0
+        return
+    fresh = (backend.get("last_updated") is not None
+             and now - float(backend["last_updated"]) <= 3.0
+             and isinstance(backend.get("metrics"), dict))
+    if not backend.get("online") or not fresh:
+        return
+
+    # System recovery is confirmed only after five consecutive successful
+    # Gateway requests completed after the failed backend became healthy again.
+    after_restore = sorted(
+        (e for e in request_events
+         if float(e.get("at", 0)) >= float(recovery_started_at)),
+        key=lambda e: float(e.get("at", 0)),
+    )
+    streak = 0
+    stable_at = None
+    for event in after_restore:
+        if event.get("ok") is True:
+            streak += 1
+            if streak == 5:
+                stable_at = float(event["at"])
+                break
+        else:
+            streak = 0
+    if stable_at is None:
+        return
+
+    adaptation_state["rt_events"].append({
+        "backend": backend_id, "started_at": failure_started_at,
+        "recovery_started_at": recovery_started_at, "completed_at": stable_at,
+        "duration_ms": round((stable_at-float(failure_started_at))*1000, 3),
+        "stable_successes": 5,
+    })
+    del adaptation_state["rt_events"][:-100]
+    adaptation_state["failed_backend"] = None
+    adaptation_state["failure_at"] = None
+    adaptation_state["recovery_started_at"] = None
+    adaptation_state["recovery_stable_samples"] = 0
+
+
+class PhaseTransitionRequest(BaseModel):
+    phase: str
+    started_at: float
+
+
+@app.post("/benchmark/phase-transition")
+def benchmark_phase_transition(body: PhaseTransitionRequest):
+    if not policy.enabled:
+        return {"tracked": False, "reason": "adaptive policy is disabled"}
+    adaptation_state.update({
+        "change_at": float(body.started_at), "phase": body.phase,
+        "stable_signature": None, "stable_samples": 0,
+        "decision_count_at_start": policy.decisions,
+    })
+    return {"tracked": True, "phase": body.phase, "started_at": body.started_at}
 
 
 def select_backend() -> str:
@@ -426,13 +532,16 @@ async def _poll_backend(server_id: str, client: httpx.AsyncClient):
         record["online"] = True
         record["error"] = None
         if not was_online and adaptation_state.get("failure_at") is not None:
-            adaptation_state["last_rt"] = round(time.time() - adaptation_state["failure_at"], 3)
-            adaptation_state["failure_at"] = None
+            adaptation_state["recovery_started_at"] = time.time()
+            adaptation_state["recovery_stable_samples"] = 0
     except Exception as exc:
         was_online = bool(record.get("online"))
         record["online"] = False
         if was_online:
             adaptation_state["failure_at"] = time.time()
+            adaptation_state["failed_backend"] = server_id
+            adaptation_state["recovery_started_at"] = None
+            adaptation_state["recovery_stable_samples"] = 0
         record["health"] = None
         record["metrics"] = None
         record["error"] = str(exc)
@@ -481,6 +590,8 @@ async def startup_tasks():
                     "spr": snap.get("spr"),
                     "li": snap.get("li"),
                 })
+                _update_adaptation_stability()
+                _update_recovery_stability()
                 metric_history.append({
                     "t": snap["timestamp"],
                     "throughput": snap["tp"],
@@ -518,6 +629,12 @@ def health():
 @app.get("/metrics-json")
 def metrics_json():
     return metrics_snapshot(include_history=True)
+
+
+@app.get("/benchmark/metrics")
+def benchmark_metrics():
+    """Compact telemetry endpoint for benchmark sampling (without long history)."""
+    return metrics_snapshot(include_history=False)
 
 
 @app.post("/work")
@@ -763,7 +880,13 @@ async def reset_experiment():
     # Every benchmark repetition starts with equal WRR weights so a previous
     # ALB-MTT run cannot leak its learned distribution into another baseline.
     lb.set_weights({server_id: 1 for server_id in BACKENDS})
-    adaptation_state.update({"change_at": None, "failure_at": None, "last_at": None, "last_rt": None})
+    adaptation_state.update({
+        "change_at": None, "phase": None, "stable_signature": None,
+        "stable_samples": 0, "decision_count_at_start": 0,
+        "at_events": [], "failure_at": None,
+        "failed_backend": None, "recovery_started_at": None,
+        "recovery_stable_samples": 0, "rt_events": [],
+    })
     policy.reset()
 
     load_state.update({

@@ -18,6 +18,7 @@ active_requests = 0
 request_count = 0
 error_count = 0
 total_processing_time_ms = 0.0
+benchmark_failure_enabled = False
 
 process = psutil.Process(os.getpid())
 # Keep process-level metrics separate; the benchmark resource metrics must be
@@ -109,6 +110,8 @@ class WorkRequest(BaseModel):
 
 @app.get("/health")
 def health_check():
+    if benchmark_failure_enabled:
+        raise HTTPException(status_code=503, detail="Benchmark-injected backend failure")
     return {
         "status": "healthy",
         "server_id": SERVER_ID,
@@ -157,6 +160,8 @@ async def _run_workload(kind: str, payload_size: int) -> None:
 async def do_work(body: WorkRequest):
     global active_requests, request_count, error_count, total_processing_time_ms
 
+    if benchmark_failure_enabled:
+        raise HTTPException(status_code=503, detail="Benchmark-injected backend failure")
     active_requests += 1
     started = time.perf_counter()
     failed = False
@@ -207,14 +212,26 @@ def get_metrics():
     }
 
 
+class BenchmarkFailureRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/benchmark/failure")
+def set_benchmark_failure(body: BenchmarkFailureRequest):
+    global benchmark_failure_enabled
+    benchmark_failure_enabled = body.enabled
+    return {"server_id": SERVER_ID, "failure_enabled": benchmark_failure_enabled}
+
+
 @app.post("/reset")
 def reset_metrics():
-    global active_requests, request_count, error_count, total_processing_time_ms
+    global active_requests, request_count, error_count, total_processing_time_ms, benchmark_failure_enabled
     if active_requests:
         raise HTTPException(status_code=409, detail="Backend has active requests")
     active_requests = 0
     request_count = 0
     error_count = 0
     total_processing_time_ms = 0.0
+    benchmark_failure_enabled = False
     process.cpu_percent(interval=None)
     return {"reset": True, "server_id": SERVER_ID}

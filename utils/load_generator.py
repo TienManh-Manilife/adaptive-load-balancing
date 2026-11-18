@@ -78,10 +78,23 @@ async def run(config: dict, events_path: Path):
     async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), limits=limits) as client:
         writer_task = asyncio.create_task(writer())
         try:
+            elapsed_before_phase = 0.0
+            failure_started = False
+            failure_backend = config.get("failure_backend_url")
+            failure_after = config.get("failure_after_seconds")
+            failure_duration = float(config.get("failure_duration_seconds", 0) or 0)
+            failure_task = None
             for phase in config["phases"]:
                 duration, rps = float(phase["duration"]), float(phase["rps"])
                 phase_start = time.monotonic()
                 epoch_start = time.time()
+                control_url = config.get("control_url", "").rstrip("/")
+                if control_url and phase.get("name") != "warmup":
+                    try:
+                        await client.post(control_url + "/benchmark/phase-transition",
+                                          json={"phase": phase["name"], "started_at": epoch_start}, timeout=2.0)
+                    except Exception:
+                        pass
                 await queue.put({"type": "phase", "name": phase["name"],
                                  "started_at": epoch_start, "duration": duration, "target_rps": rps})
                 interval = 1.0 / rps
@@ -100,6 +113,23 @@ async def run(config: dict, events_path: Path):
                     scheduled_at = epoch_start + slot_offset
                     # Never send a late burst after the phase ends. Mark that slot
                     # skipped; every planned slot remains represented exactly once.
+                    if (failure_backend and not failure_started and failure_after is not None
+                            and elapsed_before_phase + slot_offset >= float(failure_after)):
+                        try:
+                            await client.post(failure_backend.rstrip("/") + "/benchmark/failure",
+                                              json={"enabled": True}, timeout=2.0)
+                            failure_started = True
+                            await queue.put({"type": "failure_started", "at": time.time(),
+                                             "backend": config.get("failure_backend_id", "A")})
+                            async def restore_backend():
+                                await asyncio.sleep(max(0.1, failure_duration))
+                                await client.post(failure_backend.rstrip("/") + "/benchmark/failure",
+                                                  json={"enabled": False}, timeout=2.0)
+                                await queue.put({"type": "failure_restored", "at": time.time(),
+                                                 "backend": config.get("failure_backend_id", "A")})
+                            failure_task = asyncio.create_task(restore_backend())
+                        except Exception as exc:
+                            await queue.put({"type": "failure_injection_error", "error": str(exc)[:200]})
                     if now >= phase_end or len(pending) >= max_pending:
                         records["skipped"] += 1
                         await queue.put({"type": "slot", "phase_sent": phase["name"],
@@ -127,6 +157,9 @@ async def run(config: dict, events_path: Path):
                 # Other adjacent measured phases retain natural overlap.
                 if phase["name"] == "warmup" and pending:
                     await asyncio.gather(*pending)
+                elapsed_before_phase += duration
+            if failure_task is not None:
+                await failure_task
             if pending:
                 await asyncio.gather(*pending)
             await queue.put({"type": "finish", "at": time.time(), **records})

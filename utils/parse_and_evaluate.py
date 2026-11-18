@@ -35,8 +35,8 @@ METRICS = [
     ("Active Requests per Backend - B", "server_b_active_requests_avg"),
     ("Active Requests per Backend - C", "server_c_active_requests_avg"),
 
-    ("Adaptation Time (AT) [ms]", "adaptation_time_ms"),
-    ("Recovery Time (RT) [ms]", "recovery_time_ms"),
+    ("Adaptation Time (AT: phase change → policy stable) [ms]", "adaptation_time_ms"),
+    ("Recovery Time (RT: backend failure → service stable) [ms]", "recovery_time_ms"),
 
     ("CPU Usage per Backend - A [%]", "server_a_cpu_pct"),
     ("CPU Usage per Backend - B [%]", "server_b_cpu_pct"),
@@ -160,8 +160,9 @@ def calculate_metric(rows, metric_name, columns):
     """
     Tính trung bình metric trên toàn bộ các dòng
     thuộc cùng một thuật toán và trạng thái tải.
+    AT/RT được ghi trên đúng cửa sổ hoàn tất sự kiện; N/A ở các cửa sổ khác
+    bị bỏ qua, do đó trung bình chỉ lấy trên các sự kiện đo được.
     """
-
     values = []
 
     for row in rows:

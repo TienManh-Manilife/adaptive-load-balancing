@@ -78,7 +78,8 @@ def parse_scenarios(path):
             value = int(value)
         elif key in ("warmup", "duration", "cooldown", "rps", "rps_start", "rps_end", "rps_step",
                      "step_duration", "base_rps", "burst_rps", "base_duration", "burst_duration",
-                     "recovery_duration", "sla_p95_limit_ms", "sla_error_limit_pct"):
+                     "recovery_duration", "sla_p95_limit_ms", "sla_error_limit_pct",
+                     "failure_after_seconds", "failure_duration_seconds"):
             value = float(value)
         if current is None:
             defaults[key] = value
@@ -164,7 +165,7 @@ class Runner:
         return response.json()
 
     def gateway_snapshot(self):
-        response = self.client.get(self.urls["basic"] + "/metrics-json")
+        response = self.client.get(self.urls["basic"] + "/benchmark/metrics")
         response.raise_for_status()
         return response.json()
 
@@ -289,6 +290,52 @@ class Runner:
         lat = [float(e["latency_ms"]) for e in success if e.get("latency_ms") is not None]
         in_window_samples = [(ts, snap) for ts, snap in samples if a <= ts < b]
         snap = self.metric_at(samples, b)
+        backend_snap = snap.get("backends", snap) if isinstance(snap, dict) else {}
+        run_phase_starts = [float(e["started_at"]) for e in events
+                            if e.get("type") == "phase" and e.get("started_at") is not None]
+        run_started_at = min(run_phase_starts) if run_phase_starts else a
+        at_events, gateway_rt_events = [], []
+        for _, sample in samples:
+            gateway = sample.get("gateway", {}) if isinstance(sample, dict) else {}
+            for event in gateway.get("adaptation_events", []):
+                if event not in at_events:
+                    at_events.append(event)
+            for event in gateway.get("recovery_events", []):
+                if event not in gateway_rt_events:
+                    gateway_rt_events.append(event)
+        at_values = [float(e["duration_ms"]) for e in at_events
+                     if e.get("started_at") is not None
+                     and float(e["started_at"]) >= run_started_at
+                     and e.get("completed_at") is not None
+                     and a <= float(e["completed_at"]) < b]
+        # RT is measured from injected failure until five consecutive successful
+        # responses after the backend has been restored (system-level criterion).
+        rt_values = []
+        failure_starts = [e for e in events if e.get("type") == "failure_started"]
+        failure_restores = [e for e in events if e.get("type") == "failure_restored"]
+        requests_by_time = sorted((e for e in events if e.get("type") == "request"),
+                                  key=lambda e: float(e.get("completed_at") or 0))
+        for failure in failure_starts:
+            restored = next((x for x in failure_restores if float(x["at"]) >= float(failure["at"])), None)
+            if restored is None:
+                continue
+            streak = 0
+            for request in requests_by_time:
+                completed_at = request.get("completed_at")
+                if completed_at is None or float(completed_at) < float(restored["at"]):
+                    continue
+                streak = streak + 1 if request.get("ok") else 0
+                if streak >= 5:
+                    completed_at = float(request["completed_at"])
+                    if a <= completed_at < b:
+                        rt_values.append((completed_at - float(failure["at"])) * 1000.0)
+                    break
+        if not rt_values:
+            rt_values = [float(e["duration_ms"]) for e in gateway_rt_events
+                         if e.get("started_at") is not None
+                         and float(e["started_at"]) >= run_started_at
+                         and e.get("completed_at") is not None
+                         and a <= float(e["completed_at"]) < b]
         row = {key: "" for key in CSV_COLUMNS}
         p95_limit = float(s.get("sla_p95_limit_ms", 300))
         error_limit = float(s.get("sla_error_limit_pct", 1))
@@ -318,7 +365,8 @@ class Runner:
             unresolved_rate_pct=round(n_unresolved / n_sent * 100, 4) if n_sent else "N/A",
             n_sla_evaluated=n_completed, n_sla_pass=n_sla_pass,
             sla_pass_rate_pct=round(n_sla_pass / n_completed * 100, 4) if n_completed else "N/A",
-            adaptation_time_ms="N/A", recovery_time_ms="N/A",
+            adaptation_time_ms=round(statistics.fmean(at_values), 3) if at_values else "N/A",
+            recovery_time_ms=round(statistics.fmean(rt_values), 3) if rt_values else "N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
             controller_policy="multi_metric_adaptive_wrr_v1" if s.get("baseline") == "ALB-MTT" else "",
             selected_action="", notes=""
@@ -357,7 +405,7 @@ class Runner:
         routed_counts, cpu_values, ram_values, ram_pct_values = [], [], [], []
         for sid in "ABC":
             prefix = f"server_{sid.lower()}_"
-            info = snap.get(sid, {}) if isinstance(snap, dict) else {}
+            info = backend_snap.get(sid, {}) if isinstance(backend_snap, dict) else {}
             routed = sum(1 for e in requests if e.get("server_id") == sid)
             routed_counts.append(routed)
             row[prefix + "rps"] = round(routed / duration, 3)
@@ -366,7 +414,8 @@ class Runner:
             row[prefix + "request_share_pct"] = round(routed / identified_routed_total * 100, 4) if identified_routed_total else "N/A"
             cpu_samples, ram_samples, ram_pct_samples, active_samples, proc_samples = [], [], [], [], []
             for _, sample in in_window_samples:
-                metric = sample.get(sid, {}) if isinstance(sample, dict) else {}
+                backend_sample = sample.get("backends", sample) if isinstance(sample, dict) else {}
+                metric = backend_sample.get(sid, {}) if isinstance(backend_sample, dict) else {}
                 if metric.get("cpu_ba") is not None: cpu_samples.append(float(metric["cpu_ba"]))
                 if metric.get("ram_ba_mb") is not None: ram_samples.append(float(metric["ram_ba_mb"]))
                 if metric.get("ram_usage_pct") is not None: ram_pct_samples.append(float(metric["ram_usage_pct"]))
@@ -405,7 +454,7 @@ class Runner:
                                and (n_failed/n_sent*100 if n_sent else 0) <= error_limit).lower() if n_sent else "N/A"
         notes = [row["notes"]] if row["notes"] else []
         if skipped: notes.append(f"generator_skipped_slots={skipped}")
-        if not snap or any(sid not in snap for sid in "ABC"):
+        if not backend_snap or any(sid not in backend_snap for sid in "ABC"):
             notes.append("N/A: missing backend telemetry sample")
         if any(e.get("server_id") not in ("A", "B", "C") for e in requests):
             notes.append("RSpB denominator includes only requests with observed backend identity; pre-routing failures have no backend")
@@ -415,13 +464,10 @@ class Runner:
             notes.append("COUNT_INCONSISTENCY: n_planned != n_sent + n_skipped")
         if n_sent != n_success + n_failed + n_unresolved:
             notes.append("COUNT_INCONSISTENCY: n_sent != n_success + n_failed + n_unresolved")
-        # We retain phase markers and policy actions, but do not label the first
-        # policy switch as full adaptation: test.txt requires a predefined
-        # convergence criterion (e.g. routing and key metrics return to target).
-        # Until that criterion is configured, AT must remain N/A rather than
-        # reporting a misleading proxy as the requested metric.
-        notes.append("AT=N/A: phase changes are marked, but no predefined adaptation/convergence criterion is configured")
-        notes.append("RT=N/A: no controlled backend-failure injection and recovery criterion configured")
+        if row["adaptation_time_ms"] == "N/A":
+            notes.append("AT=N/A: no completed adaptive-policy convergence event in this window (3 identical algorithm/weight samples required)")
+        if row["recovery_time_ms"] == "N/A":
+            notes.append("RT=N/A: no configured backend failure or no five consecutive successful responses after recovery")
         notes.append("SPR evaluates completed requests; failed requests and unresolved requests do not pass SLA; sla_pass additionally checks the window error-rate limit")
         notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)
@@ -440,20 +486,32 @@ class Runner:
             config = {"target_url": self.urls[arch],
                       "workload": s.get("backend_workload", "medium"),
                       "payload_size": int(s.get("payload_size", 100)), "phases": schedule,
-                      "max_pending": self.args.max_pending}
+                      "max_pending": self.args.max_pending,
+                      "control_url": self.urls["basic"],
+                      "failure_backend_url": (self.backend_urls.get(str(s.get("failure_backend", "A")).upper())
+                                               if s.get("failure_after_seconds") is not None else None),
+                      "failure_backend_id": str(s.get("failure_backend", "A")).upper(),
+                      "failure_after_seconds": s.get("failure_after_seconds"),
+                      "failure_duration_seconds": s.get("failure_duration_seconds", 5.0)}
             config_file, events_file = folder / "config.json", folder / "events.jsonl"
             config_file.write_text(json.dumps(config), encoding="utf-8")
             cmd = [sys.executable, "-m", "utils.load_generator", "--config", str(config_file), "--events", str(events_file)]
             proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             samples = []
-            deadline = time.monotonic() + sum(p["duration"] for p in schedule) + 90.
+            deadline = (time.monotonic() + sum(p["duration"] for p in schedule)
+                        + float(s.get("failure_duration_seconds", 0) or 0) + 90.)
             try:
                 while proc.poll() is None:
                     if time.monotonic() > deadline:
                         proc.kill()
                         raise RuntimeError("Load generator exceeded deadline")
                     try:
-                        samples.append((time.time(), self.backend_snapshot()))
+                        backend_data = self.backend_snapshot()
+                        try:
+                            gateway_data = self.gateway_snapshot()
+                        except Exception:
+                            gateway_data = {}
+                        samples.append((time.time(), {"backends": backend_data, "gateway": gateway_data}))
                     except Exception as exc:
                         print(f"[WARN] Backend metrics sampling failed: {exc}")
                     time.sleep(.35)
@@ -519,6 +577,15 @@ class Runner:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate(timeout=10)
+                # A timed-out/aborted benchmark must never leave an injected
+                # backend outage active for subsequent experiments.
+                failure_url = config.get("failure_backend_url")
+                if failure_url:
+                    try:
+                        self.client.post(failure_url.rstrip("/") + "/benchmark/failure",
+                                         json={"enabled": False}, timeout=3.0)
+                    except Exception as exc:
+                        print(f"[WARN] Could not clear injected backend failure: {exc}")
 
     def _is_complete_run_group(self, rows, scenario):
         """Return True when a previously written run contains every expected measurement window.
@@ -661,6 +728,15 @@ def main():
         if not sid or sid in seen_ids:
             raise ValueError(f"Missing or duplicate scenario id: {sid!r}")
         seen_ids.add(sid)
+        if s.get("failure_after_seconds") is not None:
+            if float(s["failure_after_seconds"]) < 0:
+                raise ValueError(f"Scenario {sid}: failure_after_seconds must be >= 0")
+            failure_duration = float(s.get("failure_duration_seconds", 5.0))
+            if not 0 < failure_duration <= 3600:
+                raise ValueError(f"Scenario {sid}: failure_duration_seconds must be in (0, 3600]")
+            backend_id = str(s.get("failure_backend", "A")).upper()
+            if backend_id not in {"A", "B", "C"}:
+                raise ValueError(f"Scenario {sid}: failure_backend must be A, B, or C")
         baseline = s.get("baseline")
         workload = s.get("workload")
         if baseline not in BASELINE_ARCH:
