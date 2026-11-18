@@ -18,34 +18,59 @@ BACKENDS = ["server_a", "server_b", "server_c"]
 
 # Các metric được ánh xạ trực tiếp với tên cột trong CSV.
 METRICS = [
+    # Performance
     ("Throughput (TP) [req/s]", "throughput_rps"),
     ("Average Latency (L_avg) [ms]", "avg_latency_ms"),
-    ("P95 Latency (L_95) [ms]", "p95_latency_ms"),
-    ("P99 Latency (L_99) [ms]", "p99_latency_ms"),
+    ("P50 Latency [ms]", "p50_latency_ms"),
+    ("P95 Latency [ms]", "p95_latency_ms"),
+    ("P99 Latency [ms]", "p99_latency_ms"),
+
+    # Reliability and SLA
     ("Error Rate (ER) [%]", "error_rate_pct"),
     ("SLA Pass Rate (SPR) [%]", "sla_pass_rate_pct"),
+    ("SLA Window Compliance [%]", "sla_compliance_rate_pct"),
 
+    # Request distribution
     ("Request Share per Backend - A [%]", "server_a_request_share_pct"),
     ("Request Share per Backend - B [%]", "server_b_request_share_pct"),
     ("Request Share per Backend - C [%]", "server_c_request_share_pct"),
+    ("Load Imbalance (LI: CV)", "load_imbalance_cv"),
+    ("Request Imbalance [%]", "request_imbalance_pct"),
 
-    ("Load Imbalance (LI)", "load_imbalance_cv"),
+    # Active requests per backend
+    ("ARpB Instant - A", "server_a_active_requests"),
+    ("ARpB Instant - B", "server_b_active_requests"),
+    ("ARpB Instant - C", "server_c_active_requests"),
+    ("ARpB Average - A", "server_a_active_requests_avg"),
+    ("ARpB Average - B", "server_b_active_requests_avg"),
+    ("ARpB Average - C", "server_c_active_requests_avg"),
+    ("ARpB Maximum - A", "server_a_active_requests_max"),
+    ("ARpB Maximum - B", "server_b_active_requests_max"),
+    ("ARpB Maximum - C", "server_c_active_requests_max"),
 
-    ("Active Requests per Backend - A", "server_a_active_requests_avg"),
-    ("Active Requests per Backend - B", "server_b_active_requests_avg"),
-    ("Active Requests per Backend - C", "server_c_active_requests_avg"),
+    # CPU per backend
+    ("CPU_BA Average - A [%]", "server_a_cpu_pct"),
+    ("CPU_BA Average - B [%]", "server_b_cpu_pct"),
+    ("CPU_BA Average - C [%]", "server_c_cpu_pct"),
+    ("System CPU Average [%]", "system_cpu_avg_pct"),
 
-    ("Adaptation Time (AT: phase change → policy stable) [ms]", "adaptation_time_ms"),
-    ("Recovery Time (RT: backend failure → service stable) [ms]", "recovery_time_ms"),
+    # RAM per backend
+    ("RAM_BA Instant - A [MB]", "server_a_ram_mb"),
+    ("RAM_BA Instant - B [MB]", "server_b_ram_mb"),
+    ("RAM_BA Instant - C [MB]", "server_c_ram_mb"),
+    ("RAM_BA Average - A [MB]", "server_a_ram_avg_mb"),
+    ("RAM_BA Average - B [MB]", "server_b_ram_avg_mb"),
+    ("RAM_BA Average - C [MB]", "server_c_ram_avg_mb"),
+    ("RAM_BA Maximum - A [MB]", "server_a_ram_max_mb"),
+    ("RAM_BA Maximum - B [MB]", "server_b_ram_max_mb"),
+    ("RAM_BA Maximum - C [MB]", "server_c_ram_max_mb"),
+    ("System RAM Average [%]", "system_ram_avg_pct"),
 
-    ("CPU Usage per Backend - A [%]", "server_a_cpu_pct"),
-    ("CPU Usage per Backend - B [%]", "server_b_cpu_pct"),
-    ("CPU Usage per Backend - C [%]", "server_c_cpu_pct"),
+    # Backend topology
+    ("Number of Backends (N_backend)", "n_backend"),
 
-    ("RAM Usage per Backend - A [MB]", "server_a_ram_avg_mb"),
-    ("RAM Usage per Backend - B [MB]", "server_b_ram_avg_mb"),
-    ("RAM Usage per Backend - C [MB]", "server_c_ram_avg_mb"),
-
+    # Request counts
+    ("Planned Requests (N_planned)", "n_planned"),
     ("Sent Requests (N_sent)", "n_sent"),
     ("Successful Requests (N_success)", "n_success"),
     ("Failed Requests (N_failed)", "n_failed"),
@@ -53,11 +78,15 @@ METRICS = [
     ("Unresolved Requests (N_unresolved)", "n_unresolved"),
     ("Skipped Requests (N_skipped)", "n_skipped"),
 
+    # Rates
     ("Completion Rate [%]", "completion_rate_pct"),
     ("Success Rate [%]", "success_rate_pct"),
     ("Unresolved Rate [%]", "unresolved_rate_pct"),
-]
 
+    # Adaptation and recovery
+    ("Adaptation Time (AT) [ms]", "adaptation_time_ms"),
+    ("Recovery Time (RT) [ms]", "recovery_time_ms"),
+]
 
 def to_float(value):
     """Chuyển giá trị CSV thành float; dữ liệu không hợp lệ trả về None."""
@@ -158,11 +187,29 @@ def get_metric_value(row, metric_name, columns):
 
 def calculate_metric(rows, metric_name, columns):
     """
-    Tính trung bình metric trên toàn bộ các dòng
-    thuộc cùng một thuật toán và trạng thái tải.
-    AT/RT được ghi trên đúng cửa sổ hoàn tất sự kiện; N/A ở các cửa sổ khác
-    bị bỏ qua, do đó trung bình chỉ lấy trên các sự kiện đo được.
+    Tính trung bình metric trên các cửa sổ đo.
+
+    AT/RT chỉ lấy các cửa sổ có sự kiện hoàn tất.
+    SLA window compliance là tỷ lệ cửa sổ đạt SLA.
+    Giá trị không có mẫu hợp lệ được giữ là N/A.
     """
+
+    if metric_name == "sla_compliance_rate_pct":
+        evaluated = []
+
+        for row in rows:
+            value = str(row.get("sla_pass", "")).strip().lower()
+
+            if value in {"true", "1", "yes", "pass"}:
+                evaluated.append(1.0)
+            elif value in {"false", "0", "no", "fail"}:
+                evaluated.append(0.0)
+
+        if not evaluated:
+            return None
+
+        return mean(evaluated) * 100.0
+
     values = []
 
     for row in rows:
@@ -172,7 +219,6 @@ def calculate_metric(rows, metric_name, columns):
             values.append(value)
 
     return mean(values)
-
 
 def build_markdown(algorithm, workload_data, columns):
     """Tạo Markdown chỉ gồm một bảng."""

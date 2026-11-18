@@ -47,8 +47,8 @@ BASELINE_VARIANT = {
 }
 WORKLOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up"]
 BASIC_ALGORITHMS = ["round_robin", "random", "least_connections", "least_response_time", "weighted_round_robin", "alb_mtt", "hybrid_rr_lcs"]
-CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_ram_mb server_a_ram_avg_mb server_a_ram_max_mb server_a_active_requests server_a_active_requests_avg server_a_active_requests_max server_a_avg_processing_ms server_a_request_count server_a_error_count server_a_request_share_pct server_b_rps server_b_cpu_pct server_b_ram_pct server_b_ram_mb server_b_ram_avg_mb server_b_ram_max_mb server_b_active_requests server_b_active_requests_avg server_b_active_requests_max server_b_avg_processing_ms server_b_request_count server_b_error_count server_b_request_share_pct server_c_rps server_c_cpu_pct server_c_ram_pct server_c_ram_mb server_c_ram_avg_mb server_c_ram_max_mb server_c_active_requests server_c_active_requests_avg server_c_active_requests_max server_c_avg_processing_ms	server_c_request_count	server_c_error_count	server_c_request_share_pct system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct load_imbalance_cv n_sent n_planned n_success n_failed n_completed n_unresolved n_skipped completion_rate_pct success_rate_pct unresolved_rate_pct n_sla_evaluated n_sla_pass sla_pass_rate_pct adaptation_time_ms recovery_time_ms sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
-assert len(CSV_COLUMNS) == 91
+CSV_COLUMNS = """benchmark_id scenario_id run_id repeat_index seed timestamp_utc sample_index window_sec architecture architecture_variant n_backend controller_policy model_name model_version workload pattern phase target_rps actual_rps throughput_rps total_requests success_requests failed_requests error_rate_pct avg_latency_ms p50_latency_ms p95_latency_ms p99_latency_ms gateway_overhead_ms server_a_rps server_a_cpu_pct server_a_ram_pct server_a_ram_mb server_a_ram_avg_mb server_a_ram_max_mb server_a_active_requests server_a_active_requests_avg server_a_active_requests_max server_a_avg_processing_ms server_a_request_count server_a_error_count server_a_request_share_pct server_b_rps server_b_cpu_pct server_b_ram_pct server_b_ram_mb server_b_ram_avg_mb server_b_ram_max_mb server_b_active_requests server_b_active_requests_avg server_b_active_requests_max server_b_avg_processing_ms server_b_request_count server_b_error_count server_b_request_share_pct server_c_rps server_c_cpu_pct server_c_ram_pct server_c_ram_mb server_c_ram_avg_mb server_c_ram_max_mb server_c_active_requests server_c_active_requests_avg server_c_active_requests_max server_c_avg_processing_ms server_c_request_count server_c_error_count server_c_request_share_pct system_cpu_avg_pct system_ram_avg_pct request_imbalance_pct load_imbalance_cv n_sent n_planned n_success n_failed n_completed n_unresolved n_skipped completion_rate_pct success_rate_pct unresolved_rate_pct n_sla_evaluated n_sla_pass sla_pass_rate_pct adaptation_time_ms recovery_time_ms sla_p95_limit_ms sla_error_limit_pct sla_pass selected_action notes""".split()
+assert len(CSV_COLUMNS) == 92
 
 DEFAULT_URLS = {
     "basic": "http://127.0.0.1:8000",
@@ -345,9 +345,17 @@ class Runner:
         sla_pass_events = [e for e in success if e.get("latency_ms") is not None and float(e["latency_ms"]) <= p95_limit]
         n_sla_pass = len(sla_pass_events)
         row.update(
-            benchmark_id=self.batch_id, scenario_id=s["id"], run_id=run_id,
-            repeat_index=repeat_idx, seed=seed, timestamp_utc=iso(b), sample_index=idx,
-            window_sec=round(duration, 6), architecture=arch, architecture_variant=variant,
+            benchmark_id=self.batch_id,
+            scenario_id=s["id"],
+            run_id=run_id,
+            repeat_index=repeat_idx,
+            seed=seed,
+            timestamp_utc=iso(b),
+            sample_index=idx,
+            window_sec=round(duration, 6),
+            architecture=arch,
+            architecture_variant=variant,
+            n_backend=len(self.backend_urls),
             workload=s["workload"], pattern=s["pattern"], phase=phase["name"],
             target_rps=phase.get("target_rps", 0), actual_rps=round(n_sent / duration, 3),
             throughput_rps=round(n_success / duration, 3), total_requests=n_completed,
@@ -756,27 +764,92 @@ def main():
                 raise ValueError(f"Invalid {k} in {sid}: {v}")
         phases_for(s, args.duration)
 
+    # Tách ma trận benchmark thông thường và các scenario failure injection.
+    failure_scenarios = [
+        s for s in scenarios
+        if str(s.get("failure_injection", "false")).lower() == "true"
+    ]
+
+    normal_scenarios = [
+        s for s in scenarios
+        if str(s.get("failure_injection", "false")).lower() != "true"
+    ]
+
+    # Ma trận thông thường vẫn phải có đúng 8 baseline x 5 workload.
     expected_order = sorted(
-        scenarios,
-        key=lambda s: (baseline_rank[s["baseline"]], workload_rank[s["workload"]])
+        normal_scenarios,
+        key=lambda s: (
+            baseline_rank[s["baseline"]],
+            workload_rank[s["workload"]],
+        ),
     )
-    # File order must match the requested experiment order, so the plan is explicit.
-    actual_keys = [(s["baseline"], s["workload"]) for s in scenarios]
-    expected_keys = [(s["baseline"], s["workload"]) for s in expected_order]
+
+    actual_keys = [
+        (s["baseline"], s["workload"])
+        for s in normal_scenarios
+    ]
+
+    expected_keys = [
+        (s["baseline"], s["workload"])
+        for s in expected_order
+    ]
+
     if actual_keys != expected_keys:
         raise ValueError(
             "Scenario order is incorrect. Required order is each baseline in "
-            f"{BASELINE_ORDER}, each with {WORKLOAD_ORDER}. Reorder scenarios.txt."
+            f"{BASELINE_ORDER}, each with {WORKLOAD_ORDER}. "
+            "Reorder scenarios.txt."
         )
-    if len(scenarios) != len(BASELINE_ORDER) * len(WORKLOAD_ORDER):
+
+    expected_count = len(BASELINE_ORDER) * len(WORKLOAD_ORDER)
+
+    if len(normal_scenarios) != expected_count:
         raise ValueError(
-            f"Expected {len(BASELINE_ORDER) * len(WORKLOAD_ORDER)} scenarios "
-            f"(8 baselines x 5 workloads), found {len(scenarios)}"
+            f"Expected {expected_count} normal scenarios "
+            f"(8 baselines x 5 workloads), "
+            f"found {len(normal_scenarios)}"
         )
+
     for baseline in BASELINE_ORDER:
-        got = [s["workload"] for s in scenarios if s["baseline"] == baseline]
+        got = [
+            s["workload"]
+            for s in normal_scenarios
+            if s["baseline"] == baseline
+        ]
+
         if got != WORKLOAD_ORDER:
-            raise ValueError(f"{baseline} workload order is {got}; expected {WORKLOAD_ORDER}")
+            raise ValueError(
+                f"{baseline} workload order is {got}; expected {WORKLOAD_ORDER}"
+            )
+
+    # Kiểm tra riêng các scenario failure injection.
+    for scenario in failure_scenarios:
+        sid = scenario["id"]
+
+        if scenario.get("failure_after_seconds") is None:
+            raise ValueError(
+                f"Failure scenario {sid} requires failure_after_seconds"
+            )
+
+        if scenario.get("failure_duration_seconds") is None:
+            raise ValueError(
+                f"Failure scenario {sid} requires failure_duration_seconds"
+            )
+
+        if str(scenario.get("failure_backend", "A")).upper() not in {"A", "B", "C"}:
+            raise ValueError(
+                f"Failure scenario {sid}: failure_backend must be A, B, or C"
+            )
+
+        if scenario.get("pattern") not in {"steady", "burst", "ramp"}:
+            raise ValueError(
+                f"Failure scenario {sid}: unsupported pattern"
+            )
+
+    print(
+        f"[VALIDATION] {len(normal_scenarios)} normal scenarios, "
+        f"{len(failure_scenarios)} failure scenarios"
+    )
 
     selected_ids = {v.strip() for v in args.scenario.split(",")} if args.scenario else None
     candidates = [s for s in scenarios

@@ -442,12 +442,48 @@ def rerank(entries: Sequence[Dict[str, Any]],
     enriched: List[Dict[str, Any]] = []
     for entry in entries:
         metrics: Dict[str, Optional[float]] = {}
+        metric_aliases = {
+            "mean_window_p95_ms": [
+                "mean_window_p95_ms",
+                "mean_window_p95_ms_mean",
+                "p95_latency_ms",
+            ],
+            "mean_window_p99_ms": [
+                "mean_window_p99_ms",
+                "mean_window_p99_ms_mean",
+                "p99_latency_ms",
+            ],
+            "cpu_pct": [
+                "cpu_pct",
+                "cpu_pct_mean",
+                "system_cpu_avg_pct",
+            ],
+            "ram_pct": [
+                "ram_pct",
+                "ram_pct_mean",
+                "system_ram_avg_pct",
+            ],
+            "overall_request_imbalance_pct": [
+                "overall_request_imbalance_pct",
+                "overall_request_imbalance_pct_mean",
+                "request_imbalance_pct",
+            ],
+        }
+
         for defn in METRIC_DEFINITIONS:
             name = defn["name"]
-            # Ưu tiên key gốc, fallback sang key _mean (từ scenario summary)
-            val = entry.get(name)
-            if val is None:
-                val = entry.get(name + "_mean")
+
+            candidate_keys = metric_aliases.get(
+                name,
+                [name, name + "_mean"]
+            )
+
+            val = None
+
+            for key in candidate_keys:
+                if entry.get(key) is not None:
+                    val = entry.get(key)
+                    break
             if val is not None:
                 try:
                     metrics[name] = float(val)
