@@ -1,635 +1,451 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Read ONE benchmark CSV, output SIX average-metrics tables.
+
+Each row = architecture x workload (e.g. RR-Low, ALB-MTT-Failure).
+Each run is summarized from its 1-second windows first; the reported values
+are then averaged across independent runs, giving each run equal weight.
+
+Python 3.9+, standard library only.
+
+Usage:
+    python parse_metrics_groups.py results_benchmark.csv
+    python parse_metrics_groups.py results_benchmark.csv -o metrics_summary
 """
-python utils/parse_and_evaluate.py
-"""
+from __future__ import annotations
 
 import argparse
 import csv
+import html
 import math
 import re
 from collections import defaultdict
 from pathlib import Path
-import math
-import pandas as pd
-import matplotlib.pyplot as plt
+from statistics import fmean, pstdev
+from typing import Any
 
-WORKLOADS = ["Low", "Medium", "High", "Ramp-up", "Burst"]
+ARCH_ORDER = ["RR", "R", "LC", "LRT", "WRR", "NginX", "HAProxy", "ALB-MTT"]
+LOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up", "Failure"]
+NA = "N/A"
 
-BACKENDS = ["server_a", "server_b", "server_c"]
+# CSV column headers are deliberately explicit: each metric group = one table.
+GROUPS = {
+    "01_Service": [
+        ("TP_req_s", "Throughput (req/s)"),
+        ("L_avg_ms", "L_avg (ms)"),
+        ("P95_window_avg_ms", "P95 TB cửa sổ (ms)"),
+        ("P99_window_avg_ms", "P99 TB cửa sổ (ms)"),
+        ("ER_pct", "ER (%)"),
+        ("SPR_pct", "SPR (%)"),
+    ],
+    "02_Load": [
+        # Per-backend columns inserted dynamically.
+        ("LI_CV_window_avg", "LI CV TB cửa sổ"),
+    ],
+    "03_Adaptation": [
+        ("AT_ms", "AT (ms)"),
+        ("RT_ms", "RT (ms)"),
+    ],
+    "04_Resources": [
+        # Per-backend columns inserted dynamically.
+    ],
+    "05_Experiment": [
+        ("N_backend", "N_backend"),
+        ("T_s", "T trung bình mỗi lần chạy (s)"),
+        ("N_planned", "N_planned TB/lần chạy"),
+        ("N_sent", "N_sent TB/lần chạy"),
+        ("N_success", "N_success TB/lần chạy"),
+        ("N_failed", "N_failed TB/lần chạy"),
+        ("N_completed", "N_completed TB/lần chạy"),
+        ("N_unresolved", "N_unresolved TB/lần chạy"),
+        ("N_skipped", "N_skipped TB/lần chạy"),
+        ("N_SLA_evaluated", "N_SLA_evaluated TB/lần chạy"),
+        ("N_SLA_pass", "N_SLA_pass TB/lần chạy"),
+    ],
+    "06_Consistency": [
+        ("Completion_rate_pct", "Completion Rate (%)"),
+        ("Success_rate_pct", "Success Rate (%)"),
+        ("ER_pct", "ER (%)"),
+        ("Unresolved_rate_pct", "Unresolved Rate (%)"),
+        ("Check_planned", "N_planned = N_sent + N_skipped"),
+        ("Check_sent", "N_sent = N_success + N_failed + N_unresolved"),
+        ("Check_completed", "N_completed = N_success + N_failed"),
+    ],
+}
 
-# Các metric được ánh xạ trực tiếp với tên cột trong CSV.
-METRICS = [
-    # Performance
-    ("Throughput (TP) [req/s]", "throughput_rps"),
-    ("Average Latency (L_avg) [ms]", "avg_latency_ms"),
-    ("P50 Latency [ms]", "p50_latency_ms"),
-    ("P95 Latency [ms]", "p95_latency_ms"),
-    ("P99 Latency [ms]", "p99_latency_ms"),
 
-    # Reliability and SLA
-    ("Error Rate (ER) [%]", "error_rate_pct"),
-    ("SLA Pass Rate (SPR) [%]", "sla_pass_rate_pct"),
-    ("SLA Evaluated Requests", "n_sla_evaluated"),
-    ("SLA Passed Requests", "n_sla_pass"),
-    ("SLA P95 Threshold [ms]", "sla_p95_limit_ms"),
-    ("SLA Error Threshold [%]", "sla_error_limit_pct"),
-    ("SLA Window Compliance [%]", "sla_compliance_rate_pct"),
-
-    # Request distribution
-    ("Request Share per Backend - A [%]", "server_a_request_share_pct"),
-    ("Request Share per Backend - B [%]", "server_b_request_share_pct"),
-    ("Request Share per Backend - C [%]", "server_c_request_share_pct"),
-    ("Load Imbalance (LI: CV)", "load_imbalance_cv"),
-    ("Request Imbalance [%]", "request_imbalance_pct"),
-
-    # Active requests per backend
-    ("ARpB Instant - A", "server_a_active_requests"),
-    ("ARpB Instant - B", "server_b_active_requests"),
-    ("ARpB Instant - C", "server_c_active_requests"),
-    ("ARpB Average - A", "server_a_active_requests_avg"),
-    ("ARpB Average - B", "server_b_active_requests_avg"),
-    ("ARpB Average - C", "server_c_active_requests_avg"),
-    ("ARpB Maximum - A", "server_a_active_requests_max"),
-    ("ARpB Maximum - B", "server_b_active_requests_max"),
-    ("ARpB Maximum - C", "server_c_active_requests_max"),
-
-    # CPU per backend
-    ("CPU_BA Average - A [%]", "server_a_cpu_pct"),
-    ("CPU_BA Average - B [%]", "server_b_cpu_pct"),
-    ("CPU_BA Average - C [%]", "server_c_cpu_pct"),
-    ("System CPU Average [%]", "system_cpu_avg_pct"),
-    ("Gateway Overhead [ms; N/A unless directly measured]", "gateway_overhead_ms"),
-
-    # RAM per backend
-    ("RAM_BA Instant - A [MB]", "server_a_ram_mb"),
-    ("RAM_BA Instant - B [MB]", "server_b_ram_mb"),
-    ("RAM_BA Instant - C [MB]", "server_c_ram_mb"),
-    ("RAM_BA Average - A [MB]", "server_a_ram_avg_mb"),
-    ("RAM_BA Average - B [MB]", "server_b_ram_avg_mb"),
-    ("RAM_BA Average - C [MB]", "server_c_ram_avg_mb"),
-    ("RAM_BA Maximum - A [MB]", "server_a_ram_max_mb"),
-    ("RAM_BA Maximum - B [MB]", "server_b_ram_max_mb"),
-    ("RAM_BA Maximum - C [MB]", "server_c_ram_max_mb"),
-    ("System RAM Average [%]", "system_ram_avg_pct"),
-
-    # Backend topology
-    ("Number of Backends (N_backend)", "n_backend"),
-
-    # Request counts
-    ("Planned Requests (N_planned)", "n_planned"),
-    ("Sent Requests (N_sent)", "n_sent"),
-    ("Successful Requests (N_success)", "n_success"),
-    ("Failed Requests (N_failed)", "n_failed"),
-    ("Completed Requests (N_completed)", "n_completed"),
-    ("Unresolved Requests (N_unresolved)", "n_unresolved"),
-    ("Skipped Requests (N_skipped)", "n_skipped"),
-
-    # Rates
-    ("Completion Rate [%]", "completion_rate_pct"),
-    ("Success Rate [%]", "success_rate_pct"),
-    ("Unresolved Rate [%]", "unresolved_rate_pct"),
-    ("Actual Request Rate [req/s]", "actual_rps"),
-    ("Target Request Rate [req/s]", "target_rps"),
-    ("Window Duration [s]", "window_sec"),
-
-    # Adaptation and recovery
-    ("Adaptation Time (AT) [ms]", "adaptation_time_ms"),
-    ("Recovery Time (RT) [ms]", "recovery_time_ms"),
-]
-
-def to_float(value):
-    """Chuyển giá trị CSV thành float; dữ liệu không hợp lệ trả về None."""
-    if value is None:
+def number(value: Any) -> float | None:
+    if value is None or str(value).strip().lower() in {"", "n/a", "na", "none", "null", "nan", "inf", "-inf"}:
         return None
-
-    value = str(value).strip()
-
-    if value == "":
-        return None
-
     try:
-        number = float(value)
-        if math.isfinite(number):
-            return number
-    except (ValueError, TypeError):
-        pass
+        result = float(str(value).strip())
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
 
+
+def first_number(row: dict, *fields: str) -> float | None:
+    for field in fields:
+        x = number(row.get(field))
+        if x is not None:
+            return x
     return None
 
 
-def mean(values):
-    """Tính trung bình, bỏ qua các giá trị thiếu hoặc không hợp lệ."""
+def sum_column(rows: list[dict], *fields: str) -> float | None:
+    """Sum counts across windows; missing count in ANY window => N/A."""
+    values = [first_number(row, *fields) for row in rows]
+    if any(value is None for value in values):
+        return None
+    return sum(values)
+
+
+def mean_defined(values: list[float | None]) -> float | None:
+    valid = [v for v in values if v is not None and math.isfinite(v)]
+    return fmean(valid) if valid else None
+
+
+def weighted_mean(pairs: list[tuple[float | None, float | None]]) -> float | None:
+    valid = [(v, w) for v, w in pairs if v is not None and w is not None and w > 0]
+    denominator = sum(w for _, w in valid)
+    return sum(v * w for v, w in valid) / denominator if denominator > 0 else None
+
+
+def percentage(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator <= 0:
+        return None
+    return numerator / denominator * 100
+
+
+def normalized_workload(row: dict) -> str:
+    # In the uploaded CSV, failure scenarios have workload == 'Low'.
+    sid = str(row.get("scenario_id", "")).lower()
+    if sid.endswith("_failure") or sid.endswith("-failure"):
+        return "Failure"
+    return str(row.get("workload", "Unknown")).strip() or "Unknown"
+
+
+def expected_identity(a: float | None, b: float | None) -> bool | None:
+    if a is None or b is None:
+        return None
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-7)
+
+
+def add_defined(*values: float | None) -> float | None:
+    return sum(values) if all(v is not None for v in values) else None
+
+
+def backend_list(fieldnames: list[str]) -> list[str]:
+    backends = {match.group(1).upper() for field in fieldnames
+                if (match := re.fullmatch(r"server_([a-z])_request_count", field))}
+    if not backends:
+        raise ValueError("CSV thiếu cột server_a_request_count (hoặc các backend tương ứng).")
+    return sorted(backends)
+
+
+def row_label(row: dict) -> tuple[str, str]:
+    arch = str(row.get("architecture_variant") or row.get("architecture") or "Unknown").strip()
+    return arch, normalized_workload(row)
+
+
+def summarize_run(rows: list[dict], backends: list[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    out["N_planned"] = sum_column(rows, "n_planned")
+    out["N_sent"] = sum_column(rows, "n_sent", "total_requests")
+    out["N_success"] = sum_column(rows, "n_success", "success_requests")
+    out["N_failed"] = sum_column(rows, "n_failed", "failed_requests")
+    out["N_completed"] = sum_column(rows, "n_completed")
+    out["N_unresolved"] = sum_column(rows, "n_unresolved")
+    out["N_skipped"] = sum_column(rows, "n_skipped")
+    out["N_SLA_evaluated"] = sum_column(rows, "n_sla_evaluated")
+    out["N_SLA_pass"] = sum_column(rows, "n_sla_pass")
+    out["T_s"] = sum_column(rows, "window_sec")
+
+    backend_ns = [number(r.get("n_backend")) for r in rows]
+    out["N_backend"] = (backend_ns[0] if backend_ns and backend_ns[0] is not None
+                        and all(x == backend_ns[0] for x in backend_ns) else None)
+
+    n_success = out["N_success"]
+    n_sent = out["N_sent"]
+    n_failed = out["N_failed"]
+    n_completed = out["N_completed"]
+    n_unresolved = out["N_unresolved"]
+    out["TP_req_s"] = (n_success / out["T_s"] if n_success is not None
+                       and out["T_s"] is not None and out["T_s"] > 0 else None)
+
+    # L_avg is exactly recoverable: each window average weighted by success count.
+    success_windows = [(first_number(r, "n_success", "success_requests"),
+                        number(r.get("avg_latency_ms"))) for r in rows]
+    if n_success is not None and n_success > 0 and all(
+        count is not None and (count == 0 or latency is not None)
+        for count, latency in success_windows
+    ):
+        out["L_avg_ms"] = sum(count * (latency or 0)
+                              for count, latency in success_windows) / n_success
+    else:
+        out["L_avg_ms"] = None
+
+    # A percentile of pooled requests CANNOT be reconstructed from window p95/p99.
+    # This is the average of each window's percentile, not pooled-request P95/P99.
+    for metric in ("p95", "p99"):
+        values = [number(r.get(f"{metric}_latency_ms")) for r in rows
+                  if (first_number(r, "n_success", "success_requests") or 0) > 0]
+        out[f"{metric.upper()}_window_avg_ms"] = mean_defined(values)
+
+    out["ER_pct"] = percentage(n_failed, n_sent)
+    out["SPR_pct"] = percentage(out["N_SLA_pass"], out["N_SLA_evaluated"])
+    out["Completion_rate_pct"] = percentage(n_completed, n_sent)
+    out["Success_rate_pct"] = percentage(n_success, n_sent)
+    out["Unresolved_rate_pct"] = percentage(n_unresolved, n_sent)
+
+    # RSpB: routed-request counts within each run (NOT successful-response shares).
+    counts = {b: sum_column(rows, f"server_{b.lower()}_request_count") for b in backends}
+    total_routed = add_defined(*counts.values())
+    for b in backends:
+        out[f"RSpB_{b}_pct"] = percentage(counts[b], total_routed)
+
+    # LI uses the SAME routed-request counts for each backend in the SAME 1s window.
+    # Average the per-window population CV; do not compute CV over all run totals.
+    cv_samples = []
+    for r in rows:
+        values = [number(r.get(f"server_{b.lower()}_request_count")) for b in backends]
+        if all(v is not None for v in values) and fmean(values) > 0:
+            cv_samples.append((pstdev(values) / fmean(values), number(r.get("window_sec"))))
+    out["LI_CV_window_avg"] = weighted_mean(cv_samples)
+
+    # Time-series samples: average over time per run, then average across runs.
+    for b in backends:
+        prefix = f"server_{b.lower()}_"
+        out[f"ARpB_{b}_avg"] = weighted_mean([
+            (first_number(r, prefix + "active_requests_avg", prefix + "active_requests"),
+             number(r.get("window_sec"))) for r in rows
+        ])
+        out[f"CPU_{b}_avg_pct"] = weighted_mean([
+            (number(r.get(prefix + "cpu_pct")), number(r.get("window_sec"))) for r in rows
+        ])
+        out[f"RAM_{b}_avg_mb"] = weighted_mean([
+            (first_number(r, prefix + "ram_avg_mb", prefix + "ram_mb"),
+             number(r.get("window_sec"))) for r in rows
+        ])
+        peaks = [first_number(r, prefix + "ram_max_mb", prefix + "ram_mb") for r in rows]
+        peaks = [v for v in peaks if v is not None]
+        out[f"RAM_{b}_max_mb"] = max(peaks) if peaks else None
+
+    # These are event measurements. No observed event => N/A, never 0.
+    out["AT_ms"] = mean_defined([number(r.get("adaptation_time_ms")) for r in rows])
+    out["RT_ms"] = mean_defined([number(r.get("recovery_time_ms")) for r in rows])
+
+    out["Check_planned"] = expected_identity(
+        out["N_planned"], add_defined(out["N_sent"], out["N_skipped"]))
+    out["Check_sent"] = expected_identity(
+        out["N_sent"], add_defined(out["N_success"], out["N_failed"], out["N_unresolved"]))
+    out["Check_completed"] = expected_identity(
+        out["N_completed"], add_defined(out["N_success"], out["N_failed"]))
+    return out
+
+
+def check_status(values: list[bool | None]) -> str:
     valid = [v for v in values if v is not None]
-
     if not valid:
-        return None
+        return NA
+    passed = sum(1 for x in valid if x)
+    return f"{'PASS' if passed == len(valid) and len(valid) == len(values) else 'FAIL'} ({passed}/{len(values)})"
 
-    return sum(valid) / len(valid)
 
-
-def format_value(value):
+def compact(value: float | str | None) -> str:
     if value is None:
-        return "N/A"
-
-    return f"{value:.4f}".rstrip("0").rstrip(".")
-
-
-def safe_filename(name):
-    """Loại bỏ ký tự không phù hợp khi tạo tên file."""
-    return re.sub(r'[\\/:*?"<>|]', "_", str(name)).strip()
-
-
-def normalize_workload(value):
-    if value is None:
-        return None
-
-    value = str(value).strip().lower()
-
-    mapping = {
-        "low": "Low",
-        "medium": "Medium",
-        "high": "High",
-        "ramp-up": "Ramp-up",
-        "ramp_up": "Ramp-up",
-        "rampup": "Ramp-up",
-        "burst": "Burst",
-    }
-
-    return mapping.get(value)
-
-
-def read_csv(input_path):
-    """Đọc toàn bộ dữ liệu CSV."""
-    with open(input_path, "r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-
-        if not reader.fieldnames:
-            raise ValueError("CSV không có header.")
-
-        rows = list(reader)
-        columns = set(reader.fieldnames)
-
-    return rows, columns
-
-
-def get_metric_value(row, metric_name, columns):
-    """
-    Lấy giá trị metric từ một dòng CSV.
-
-    RAM ưu tiên cột ram_avg_mb.
-    Nếu không có dữ liệu, sử dụng ram_mb.
-    """
-
-    if metric_name.endswith("_ram_avg_mb"):
-        value = to_float(row.get(metric_name))
-
-        if value is None:
-            fallback = metric_name.replace(
-                "_ram_avg_mb", "_ram_mb"
-            )
-            value = to_float(row.get(fallback))
-
+        return NA
+    if isinstance(value, str):
         return value
+    if not math.isfinite(value):
+        return NA
+    # Keep readable precision without destroying small nonzero values.
+    return f"{value:.3f}"
 
-    return to_float(row.get(metric_name))
+
+def columns_for_group(group_name: str, backends: list[str]) -> list[tuple[str, str]]:
+    if group_name == "02_Load":
+        return ([ (f"RSpB_{b}_pct", f"RSpB {b} (%)") for b in backends]
+                + GROUPS[group_name]
+                + [(f"ARpB_{b}_avg", f"ARpB {b} TB") for b in backends])
+    if group_name == "04_Resources":
+        return ([ (f"CPU_{b}_avg_pct", f"CPU {b} TB (%)") for b in backends]
+                + [(f"RAM_{b}_avg_mb", f"RAM {b} TB (MB)") for b in backends]
+                + [(f"RAM_{b}_max_mb", f"RAM {b} peak TB (MB)") for b in backends])
+    return GROUPS[group_name]
 
 
-def calculate_metric(rows, metric_name, columns):
-    """
-    Tính trung bình metric trên các cửa sổ đo.
-
-    AT/RT chỉ lấy các cửa sổ có sự kiện hoàn tất.
-    SLA window compliance là tỷ lệ cửa sổ đạt SLA.
-    Giá trị không có mẫu hợp lệ được giữ là N/A.
-    """
-
-    if metric_name in SUM_METRICS:
-        valid = [to_float(row.get(metric_name)) for row in rows]
-        valid = [x for x in valid if x is not None]
-        return sum(valid) if valid else None
-
-    if metric_name in RATIO_METRICS:
-        numerator, denominator = RATIO_METRICS[metric_name]
-        pairs = [(to_float(r.get(numerator)), to_float(r.get(denominator))) for r in rows]
-        pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
-        den = sum(b for _, b in pairs)
-        return 100.0 * sum(a for a, _ in pairs) / den if den > 0 else None
-
-    if metric_name in {"throughput_rps", "actual_rps", "target_rps"}:
-        count_key = {"throughput_rps": "n_success", "actual_rps": "n_sent"}.get(metric_name)
-        if count_key:
-            count = sum(to_float(r.get(count_key)) or 0.0 for r in rows)
-            seconds = sum(to_float(r.get("window_sec")) or 0.0 for r in rows)
-            return count / seconds if seconds > 0 else None
-
-    if metric_name.endswith("_request_share_pct"):
-        prefix = metric_name.replace("_request_share_pct", "")
-        numerator = sum(to_float(r.get(prefix + "_request_count")) or 0 for r in rows)
-        denominator = sum(sum(to_float(r.get(f"server_{sid}_request_count")) or 0 for sid in "abc") for r in rows)
-        return numerator / denominator * 100.0 if denominator > 0 else None
-
-    if metric_name == "sla_compliance_rate_pct":
-        evaluated = []
-
-        for row in rows:
-            value = str(row.get("sla_pass", "")).strip().lower()
-
-            if value in {"true", "1", "yes", "pass"}:
-                evaluated.append(1.0)
-            elif value in {"false", "0", "no", "fail"}:
-                evaluated.append(0.0)
-
-        if not evaluated:
-            return None
-
-        return mean(evaluated) * 100.0
-
-    values = []
-
+def build_summary(rows: list[dict], backends: list[str]) -> list[dict]:
+    by_run: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for row in rows:
-        value = get_metric_value(row, metric_name, columns)
+        arch, load = row_label(row)
+        # Avoid accidentally collapsing different repeats into the same run.
+        rid = str(row.get("run_id") or "").strip()
+        if not rid:
+            rid = f"{row.get('scenario_id', '')}::repeat={row.get('repeat_index', '1')}"
+        by_run[(arch, load, rid)].append(row)
 
-        if value is not None:
-            values.append(value)
+    by_group: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for (arch, load, _rid), run_rows in by_run.items():
+        by_group[(arch, load)].append(summarize_run(run_rows, backends))
 
-    return mean(values)
-
-# Throughput, event counts and rate denominators must be aggregated over the
-# underlying requests/time, not averaged as percentages from unequal windows.
-COUNT_METRICS = {
-    "n_backend", "n_planned", "n_sent", "n_success", "n_failed", "n_completed",
-    "n_unresolved", "n_skipped", "n_sla_evaluated", "n_sla_pass",
-    "total_requests", "success_requests", "failed_requests",
-    "server_a_request_count", "server_b_request_count", "server_c_request_count",
-    "server_a_error_count", "server_b_error_count", "server_c_error_count",
-}
-SUM_METRICS = COUNT_METRICS - {"n_backend"}
-RATIO_METRICS = {
-    "error_rate_pct": ("n_failed", "n_sent"),
-    "sla_pass_rate_pct": ("n_sla_pass", "n_sla_evaluated"),
-    "completion_rate_pct": ("n_completed", "n_sent"),
-    "success_rate_pct": ("n_success", "n_sent"),
-    "unresolved_rate_pct": ("n_unresolved", "n_sent"),
-}
-
-
-def build_markdown(algorithm, workload_data, columns):
-    """Tạo Markdown chỉ gồm một bảng."""
-
-    lines = []
-
-    lines.append("| Metric | " + " | ".join(WORKLOADS) + " |")
-    lines.append(
-        "|---|"
-        + "|".join(["---:"] * len(WORKLOADS))
-        + "|"
-    )
-
-    reported = {name for _, name in METRICS}
-    metadata = {"benchmark_id", "scenario_id", "run_id", "repeat_index", "seed",
-                "timestamp_utc", "sample_index", "architecture", "architecture_variant",
-                "controller_policy", "model_name", "model_version", "workload", "pattern",
-                "phase", "selected_action", "notes", "sla_pass"}
-    extra_metrics = [(col.replace("_", " ").title(), col) for col in sorted(columns)
-                     if col not in reported and col not in metadata
-                     and any(to_float(r.get(col)) is not None
-                             for group in workload_data.values() for r in group)]
-    for metric_label, metric_column in METRICS + extra_metrics:
-        cells = []
-
-        for workload in WORKLOADS:
-            rows = workload_data.get(workload, [])
-
-            value = calculate_metric(
-                rows,
-                metric_column,
-                columns
-            )
-
-            cells.append(format_value(value))
-
-        lines.append(
-            "| "
-            + metric_label
-            + " | "
-            + " | ".join(cells)
-            + " |"
-        )
-
-    return "\n".join(lines) + "\n"
-
-
-def parse_and_evaluate(input_path, output_dir):
-    rows, columns = read_csv(input_path)
-
-    required_columns = {
-        "architecture_variant",
-        "workload",
-    }
-
-    missing = required_columns - columns
-
-    if missing:
-        raise ValueError(
-            "CSV thiếu các cột bắt buộc: "
-            + ", ".join(sorted(missing))
-        )
-
-    # Nhóm dữ liệu theo thuật toán và trạng thái tải.
-    grouped = defaultdict(
-        lambda: defaultdict(list)
-    )
-
-    algorithms = set()
-
-    for row in rows:
-        algorithm = row.get("architecture_variant", "").strip()
-        workload = normalize_workload(row.get("workload"))
-
-        if not algorithm or not workload:
-            continue
-
-        algorithms.add(algorithm)
-        grouped[algorithm][workload].append(row)
-
-    if not algorithms:
-        raise ValueError(
-            "Không tìm thấy thuật toán hoặc trạng thái tải hợp lệ."
-        )
-
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Xóa các file Markdown cũ để tránh giữ lại kết quả của lần chạy trước.
-    for old_file in output_dir.glob("*.md"):
-        old_file.unlink()
-
-    for algorithm in sorted(algorithms):
-        markdown = build_markdown(
-            algorithm,
-            grouped[algorithm],
-            columns
-        )
-
-        output_file = (
-            output_dir / f"{safe_filename(algorithm)}.md"
-        )
-
-        output_file.write_text(
-            markdown,
-            encoding="utf-8"
-        )
-
-        print(f"Created: {output_file}")
-
-    print(f"\nCompleted: {len(algorithms)} algorithms.")
-    print(f"Output directory: {output_dir.resolve()}")
-    # Feed the measured windows into the existing weighted scoring engine.
-    try:
-        from .score_benchmark import score_csv
-    except ImportError:
-        from score_benchmark import score_csv
-    score_file = output_dir / "scores.csv"
-    print(f"Score evaluation: {score_csv(Path(input_path), score_file)} run/phase groups -> {score_file}")
-
-
-def plot_evaluation_comparison(
-    evaluation_dir="results/evaluation",
-    states=("Low", "Medium", "High", "Ramp-up", "Burst"),
-    plots_per_figure=4,
-    dpi=300
-):
-    """
-    Đọc các file Markdown trong evaluation_dir,
-    vẽ đồ thị so sánh metric giữa các thuật toán.
-
-    Mỗi figure gồm tối đa 4 đồ thị.
-    Các figure được lưu trực tiếp trong evaluation_dir.
-    """
-
-    evaluation_dir = Path(evaluation_dir)
-
-    if not evaluation_dir.exists():
-        raise FileNotFoundError(
-            f"Không tìm thấy folder: {evaluation_dir}"
-        )
-
-    md_files = sorted(evaluation_dir.glob("*.md"))
-
-    if not md_files:
-        raise FileNotFoundError(
-            f"Không tìm thấy file Markdown trong {evaluation_dir}"
-        )
-
-    # metric -> algorithm -> state -> value
-    metrics_data = {}
-
-    def extract_value(cell):
-        """Trích xuất giá trị số từ một ô Markdown."""
-
-        cell = cell.strip()
-
-        if not cell or cell.upper() in {"N/A", "NA", "-", "NONE"}:
-            return None
-
-        # Loại bỏ dấu phẩy phân cách hàng nghìn
-        cell = cell.replace(",", "")
-
-        # Lấy các giá trị số trong ô
-        numbers = re.findall(
-            r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?",
-            cell
-        )
-
-        if not numbers:
-            return None
-
-        values = [float(number) for number in numbers]
-
-        # Nếu ô chứa nhiều giá trị (ví dụ backend A/B/C),
-        # lấy trung bình các giá trị số trong ô.
-        return sum(values) / len(values)
-
-    # Đọc tất cả file Markdown
-    for md_file in md_files:
-
-        algorithm = md_file.stem
-
-        content = md_file.read_text(encoding="utf-8")
-
-        for line in content.splitlines():
-
-            line = line.strip()
-
-            # Chỉ xử lý các dòng trong bảng Markdown
-            if not line.startswith("|"):
-                continue
-
-            cells = [
-                cell.strip()
-                for cell in line.strip("|").split("|")
-            ]
-
-            if len(cells) < len(states) + 1:
-                continue
-
-            metric = cells[0]
-
-            # Bỏ qua dòng tiêu đề và dòng phân cách
-            if (
-                metric.lower() in {"metric", "metrics"}
-                or re.fullmatch(r"[-:\s]+", metric)
-            ):
-                continue
-
-            # Chỉ lấy các cột trạng thái được yêu cầu
-            state_values = {}
-
-            for index, state in enumerate(states, start=1):
-
-                if index >= len(cells):
-                    state_values[state] = None
+    summary = []
+    for (arch, load), runs in sorted(by_group.items(), key=lambda item: (
+        ARCH_ORDER.index(item[0][0]) if item[0][0] in ARCH_ORDER else 999,
+        LOAD_ORDER.index(item[0][1]) if item[0][1] in LOAD_ORDER else 999,
+        item[0][0], item[0][1]
+    )):
+        item: dict[str, Any] = {"Kiến trúc - mức tải": f"{arch}-{load}", "Số lần chạy": len(runs), "_workload": load}
+        for group_name in GROUPS:
+            for field, _title in columns_for_group(group_name, backends):
+                values = [r[field] for r in runs]
+                if field.startswith("Check_"):
+                    item[field] = check_status(values)
                 else:
-                    state_values[state] = extract_value(
-                        cells[index]
-                    )
-
-            if metric not in metrics_data:
-                metrics_data[metric] = {}
-
-            metrics_data[metric][algorithm] = state_values
-
-    if not metrics_data:
-        raise ValueError(
-            "Không đọc được bảng metric từ các file Markdown."
-        )
-
-    # Sắp xếp metric để kết quả ổn định
-    metric_names = sorted(metrics_data.keys())
-
-    # Chia metric thành từng nhóm, mỗi nhóm tối đa 4 metric
-    total_figures = math.ceil(
-        len(metric_names) / plots_per_figure
-    )
-
-    plt.rcParams.update({
-        "font.size": 9,
-        "axes.titlesize": 11,
-        "axes.labelsize": 9,
-        "legend.fontsize": 8
-    })
-
-    for figure_index in range(total_figures):
-
-        start = figure_index * plots_per_figure
-        end = start + plots_per_figure
-
-        current_metrics = metric_names[start:end]
-
-        fig, axes = plt.subplots(
-            2,
-            2,
-            figsize=(15, 10)
-        )
-
-        axes = axes.flatten()
-
-        for plot_index, metric in enumerate(current_metrics):
-
-            ax = axes[plot_index]
-
-            for algorithm, state_data in metrics_data[metric].items():
-
-                values = [
-                    state_data.get(state)
-                    for state in states
-                ]
-
-                # Chuyển None thành NaN để matplotlib bỏ qua
-                values = [
-                    float("nan") if value is None else value
-                    for value in values
-                ]
-
-                ax.plot(
-                    states,
-                    values,
-                    marker="o",
-                    linewidth=1.8,
-                    markersize=5,
-                    label=algorithm
-                )
-
-            ax.set_title(metric)
-            ax.set_xlabel("Workload State")
-            ax.set_ylabel("Value")
-            ax.grid(True, linestyle="--", alpha=0.4)
-            ax.legend(loc="best")
-            ax.tick_params(axis="x", rotation=15)
-
-        # Ẩn các subplot không sử dụng
-        for unused_index in range(
-            len(current_metrics),
-            len(axes)
-        ):
-            axes[unused_index].set_visible(False)
-
-        fig.tight_layout()
-
-        output_path = evaluation_dir / (
-            f"comparison_{figure_index + 1:02d}.png"
-        )
-
-        fig.savefig(
-            output_path,
-            dpi=dpi,
-            bbox_inches="tight"
-        )
-
-        plt.close(fig)
-
-        print(f"Saved: {output_path}")
-
-    print(
-        f"\nHoàn thành: {total_figures} figures, "
-        f"{len(metric_names)} metrics, "
-        f"{len(md_files)} algorithms."
-    )
+                    item[field] = mean_defined(values)
+        summary.append(item)
+    return summary
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Parse benchmark CSV and generate Markdown metric tables."
-    )
+def export_csvs(outdir: Path, summary: list[dict], backends: list[str]) -> None:
+    outdir.mkdir(parents=True, exist_ok=True)
+    for group_name in GROUPS:
+        cols = columns_for_group(group_name, backends)
+        path = outdir / f"{group_name}.csv"
+        with path.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Kiến trúc - mức tải", "Số lần chạy"] + [title for _, title in cols])
+            for item in summary:
+                writer.writerow([item["Kiến trúc - mức tải"], item["Số lần chạy"]]
+                                + [compact(item[field]) for field, _ in cols])
+        print(f"  {path}")
 
-    parser.add_argument(
-        "-i",
-        "--input",
-        default="results/results_benchmark.csv",
-        help="Đường dẫn CSV đầu vào."
-    )
 
-    parser.add_argument(
-        "-o",
-        "--output",
-        default="results/evaluation",
-        help="Thư mục chứa các file Markdown."
-    )
+def export_html(outdir: Path, summary: list[dict], backends: list[str], input_name: str) -> None:
+    group_labels = {
+        "01_Service": "1. HIỆU NĂNG VÀ ĐỘ TIN CẬY CỦA DỊCH VỤ",
+        "02_Load": "2. PHÂN PHỐI TẢI",
+        "03_Adaptation": "3. KHẢ NĂNG THÍCH NGHI",
+        "04_Resources": "4. CHI PHÍ TÀI NGUYÊN",
+        "05_Experiment": "5. ĐỘ TIN CẬY THÍ NGHIỆM",
+        "06_Consistency": "6. KIỂM TRA TÍNH NHẤT QUÁN",
+    }
+    parts = ["""<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Benchmark Metrics Summary</title>
+<style>
+:root{color-scheme:light;font-family:Arial,system-ui,sans-serif}
+body{margin:24px;color:#172334;background:#f5f7fa}
+h1{font-size:24px;margin:0 0 10px}p{color:#465466;line-height:1.55}
+section{background:white;padding:16px;border-radius:10px;margin:24px 0;box-shadow:0 1px 5px #0001}
+h2{font-size:17px;margin:0 0 16px}
+.scroll{overflow-x:auto;max-height:720px}table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px}
+th,td{padding:9px 12px;border-bottom:1px solid #e6e9ee;text-align:right;white-space:nowrap}
+th{position:sticky;top:0;background:#e9eef7;color:#273b5d;font-weight:700;z-index:2}
+tr:nth-child(even) td{background:#fafbfc}td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:1;background:#fff;font-weight:bold}
+th:first-child{z-index:3;background:#e9eef7}
+input[type="search"]{padding:10px;border:1px solid #bec9d6;border-radius:6px;max-width:420px;width:95%;font-size:14px}
+.filters{background:#fff;padding:14px 18px;border-radius:10px;margin:18px 0;box-shadow:0 1px 5px #0001}
+.filters .load-list{display:flex;flex-wrap:wrap;gap:10px 16px;margin:10px 0}
+.filters .load-option{display:inline-flex;align-items:center;gap:6px;padding:7px 11px;border:1px solid #d6deea;border-radius:7px;cursor:pointer;user-select:none}
+.filters .load-option:has(input:checked){background:#eaf1ff;border-color:#668ed2;color:#153c7a}
+.filters .load-option input{width:auto;margin:0;accent-color:#2456a5}
+.filters button{padding:7px 12px;border-radius:6px;border:1px solid #9bb0ce;background:white;cursor:pointer;color:#2456a5}
+.filters button:hover{background:#eaf1ff}
+.row-count{font-size:12px;color:#576b84;font-weight:normal;margin-left:10px}
+tr[hidden]{display:none!important}
+small{color:#596b80}nav a{display:inline-block;margin:6px 14px 6px 0;color:#2456a5}
+</style></head><body>"""]
+    parts += ["<h1>Bảng tổng hợp metrics benchmark</h1>",
+              f"<p>Nguồn dữ liệu: <strong>{html.escape(input_name)}</strong> (chỉ 1 CSV). "
+              "Mỗi hàng = kiến trúc × mức tải. Mỗi giá trị = trung bình các lần chạy độc lập.</p>",
+              "<p><strong>Lưu ý:</strong> P95/P99 trong file nguồn được đo theo cửa sổ; "
+              "bảng trình bày trung bình P95/P99 cửa sổ, không phải phân vị chính xác của toàn bộ request. "
+              "AT/RT không có sự kiện đo được sẽ là N/A.</p>",
+              '<div class="filters"><label for="search"><strong>Tìm kiến trúc / mức tải:</strong></label> '
+              '<input id="search" type="search" placeholder="VD: ALB-MTT-High" oninput="applyFilters()">',
+              '<p><strong>Lọc mức tải (chọn nhiều):</strong> Không chọn mức tải nào = hiển thị tất cả.</p>',
+              '<div class="load-list" id="loadFilters">'
+              + "".join(
+                  f'<label class="load-option"><input type="checkbox" class="load-filter" '
+                  f'value="{html.escape(load, quote=True)}" onchange="applyFilters()">'
+                  f'{html.escape(load)}</label>'
+                  for load in (list(LOAD_ORDER) + sorted({r["_workload"] for r in summary} - set(LOAD_ORDER)))
+                  if any(r["_workload"] == load for r in summary)
+              )
+              + '</div><button type="button" onclick="clearLoadFilters()">Bỏ lọc mức tải</button></div>',
+              "<nav>" + "".join(f'<a href="#{g}">{html.escape(label)}</a>'
+                                      for g, label in group_labels.items()) + "</nav>"]
+    for group_name, title in group_labels.items():
+        cols = columns_for_group(group_name, backends)
+        parts.append(f'<section class="metrics-group" id="{group_name}"><h2>{html.escape(title)}'
+                     f'<span class="row-count"></span></h2><div class="scroll"><table>')
+        headers = ["Kiến trúc - mức tải", "Số lần chạy"] + [title for _, title in cols]
+        parts.append("<thead><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in headers) + "</tr></thead><tbody>")
+        for item in summary:
+            cells = [item["Kiến trúc - mức tải"], str(item["Số lần chạy"])]
+            cells += [compact(item[field]) for field, _ in cols]
+            parts.append(
+                f'<tr data-workload="{html.escape(item["_workload"], quote=True)}">'
+                + "".join(f"<td>{html.escape(value)}</td>" for value in cells)
+                + "</tr>"
+            )
+        parts.append("</tbody></table></div></section>")
+    parts.append("""<script>
+function applyFilters() {
+  const search = document.getElementById('search').value.toLocaleLowerCase().trim();
+  const selectedLoads = new Set(
+    [...document.querySelectorAll('.load-filter:checked')].map(input => input.value)
+  );
+  for (const section of document.querySelectorAll('.metrics-group')) {
+    let visible = 0;
+    const rows = section.querySelectorAll('tbody tr');
+    for (const row of rows) {
+      const matchLoad = selectedLoads.size === 0 || selectedLoads.has(row.dataset.workload);
+      const matchSearch = row.cells[0].textContent.toLocaleLowerCase().includes(search);
+      row.hidden = !(matchLoad && matchSearch);
+      if (!row.hidden) visible++;
+    }
+    section.querySelector('.row-count').textContent = `(${visible}/${rows.length} dòng)`;
+  }
+}
+function clearLoadFilters() {
+  for (const checkbox of document.querySelectorAll('.load-filter')) checkbox.checked = false;
+  applyFilters();
+}
+document.addEventListener('DOMContentLoaded', applyFilters);
+</script></body></html>""")
+    path = outdir / "metrics_summary.html"
+    path.write_text("\n".join(parts), encoding="utf-8")
+    print(f"  {path}")
 
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Parse ONE benchmark CSV into 6 average-metrics tables")
+    parser.add_argument("input", type=Path, nargs="?", default=Path("results/results_benchmark.csv"),
+                        help="Đường dẫn đến DUY NHẤT 1 file results_benchmark.csv")
+    parser.add_argument("-o", "--output", type=Path, default=Path("results/evaluation"),
+                        help="Thư mục lưu 6 bảng CSV và 1 báo cáo HTML")
     args = parser.parse_args()
 
-    input_path = Path(args.input)
+    with args.input.open("r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        fieldnames = reader.fieldnames or []
+        required = {"architecture_variant", "workload", "scenario_id", "window_sec", "n_sent", "n_success"}
+        missing = sorted(required - set(fieldnames))
+        if missing:
+            raise ValueError(f"CSV thiếu các cột bắt buộc: {', '.join(missing)}")
+        backends = backend_list(fieldnames)
+        rows = list(reader)
+    if not rows:
+        raise ValueError("CSV không chứa dòng dữ liệu")
 
-    if not input_path.exists():
-        raise FileNotFoundError(
-            f"Không tìm thấy file CSV: {input_path}"
-        )
-
-    parse_and_evaluate(
-        input_path,
-        args.output
-    )
+    summary = build_summary(rows, backends)
+    print(f"Đã đọc {len(rows)} cửa sổ đo; tổng hợp thành {len(summary)} hàng kiến trúc-mức tải.")
+    print(f"Đang xuất 6 bảng tại {args.output}:")
+    export_csvs(args.output, summary, backends)
+    export_html(args.output, summary, backends, args.input.name)
+    print("Hoàn tất. Mở metrics_summary.html để xem cả 6 bảng.")
 
 
 if __name__ == "__main__":
-    # main()
-    plot_evaluation_comparison()
+    main()
