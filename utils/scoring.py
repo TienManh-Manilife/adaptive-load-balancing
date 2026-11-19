@@ -467,6 +467,7 @@ def rerank(entries: Sequence[Dict[str, Any]],
                 "overall_request_imbalance_pct",
                 "overall_request_imbalance_pct_mean",
                 "request_imbalance_pct",
+                "load_imbalance_cv",
             ],
         }
 
@@ -481,9 +482,15 @@ def rerank(entries: Sequence[Dict[str, Any]],
             val = None
 
             for key in candidate_keys:
-                if entry.get(key) is not None:
-                    val = entry.get(key)
-                    break
+                raw = entry.get(key)
+                if raw is not None:
+                    try:
+                        candidate = float(raw)
+                        if math.isfinite(candidate):
+                            val = candidate
+                            break
+                    except (TypeError, ValueError):
+                        continue
             if val is not None:
                 try:
                     metrics[name] = float(val)

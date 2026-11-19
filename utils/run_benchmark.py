@@ -308,34 +308,14 @@ class Runner:
                      and float(e["started_at"]) >= run_started_at
                      and e.get("completed_at") is not None
                      and a <= float(e["completed_at"]) < b]
-        # RT is measured from injected failure until five consecutive successful
-        # responses after the backend has been restored (system-level criterion).
-        rt_values = []
-        failure_starts = [e for e in events if e.get("type") == "failure_started"]
-        failure_restores = [e for e in events if e.get("type") == "failure_restored"]
-        requests_by_time = sorted((e for e in events if e.get("type") == "request"),
-                                  key=lambda e: float(e.get("completed_at") or 0))
-        for failure in failure_starts:
-            restored = next((x for x in failure_restores if float(x["at"]) >= float(failure["at"])), None)
-            if restored is None:
-                continue
-            streak = 0
-            for request in requests_by_time:
-                completed_at = request.get("completed_at")
-                if completed_at is None or float(completed_at) < float(restored["at"]):
-                    continue
-                streak = streak + 1 if request.get("ok") else 0
-                if streak >= 5:
-                    completed_at = float(request["completed_at"])
-                    if a <= completed_at < b:
-                        rt_values.append((completed_at - float(failure["at"])) * 1000.0)
-                    break
-        if not rt_values:
-            rt_values = [float(e["duration_ms"]) for e in gateway_rt_events
-                         if e.get("started_at") is not None
-                         and float(e["started_at"]) >= run_started_at
-                         and e.get("completed_at") is not None
-                         and a <= float(e["completed_at"]) < b]
+        # Gateway RT requires failed backend online, fresh telemetry and a
+        # five-success streak. Global success streak alone would incorrectly
+        # count requests served by unaffected backends as backend recovery.
+        rt_values = [float(e["duration_ms"]) for e in gateway_rt_events
+                     if e.get("started_at") is not None
+                     and float(e["started_at"]) >= run_started_at
+                     and e.get("completed_at") is not None
+                     and a <= float(e["completed_at"]) < b]
         row = {key: "" for key in CSV_COLUMNS}
         p95_limit = float(s.get("sla_p95_limit_ms", 300))
         error_limit = float(s.get("sla_error_limit_pct", 1))
@@ -475,7 +455,7 @@ class Runner:
         if row["adaptation_time_ms"] == "N/A":
             notes.append("AT=N/A: no completed adaptive-policy convergence event in this window (3 identical algorithm/weight samples required)")
         if row["recovery_time_ms"] == "N/A":
-            notes.append("RT=N/A: no configured backend failure or no five consecutive successful responses after recovery")
+            notes.append("RT=N/A: no confirmed gateway recovery event for injected backend in this window")
         notes.append("SPR evaluates completed requests; failed requests and unresolved requests do not pass SLA; sla_pass additionally checks the window error-rate limit")
         notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)

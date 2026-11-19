@@ -28,6 +28,10 @@ METRICS = [
     # Reliability and SLA
     ("Error Rate (ER) [%]", "error_rate_pct"),
     ("SLA Pass Rate (SPR) [%]", "sla_pass_rate_pct"),
+    ("SLA Evaluated Requests", "n_sla_evaluated"),
+    ("SLA Passed Requests", "n_sla_pass"),
+    ("SLA P95 Threshold [ms]", "sla_p95_limit_ms"),
+    ("SLA Error Threshold [%]", "sla_error_limit_pct"),
     ("SLA Window Compliance [%]", "sla_compliance_rate_pct"),
 
     # Request distribution
@@ -53,6 +57,7 @@ METRICS = [
     ("CPU_BA Average - B [%]", "server_b_cpu_pct"),
     ("CPU_BA Average - C [%]", "server_c_cpu_pct"),
     ("System CPU Average [%]", "system_cpu_avg_pct"),
+    ("Gateway Overhead [ms; N/A unless directly measured]", "gateway_overhead_ms"),
 
     # RAM per backend
     ("RAM_BA Instant - A [MB]", "server_a_ram_mb"),
@@ -82,6 +87,9 @@ METRICS = [
     ("Completion Rate [%]", "completion_rate_pct"),
     ("Success Rate [%]", "success_rate_pct"),
     ("Unresolved Rate [%]", "unresolved_rate_pct"),
+    ("Actual Request Rate [req/s]", "actual_rps"),
+    ("Target Request Rate [req/s]", "target_rps"),
+    ("Window Duration [s]", "window_sec"),
 
     # Adaptation and recovery
     ("Adaptation Time (AT) [ms]", "adaptation_time_ms"),
@@ -194,6 +202,31 @@ def calculate_metric(rows, metric_name, columns):
     Giá trị không có mẫu hợp lệ được giữ là N/A.
     """
 
+    if metric_name in SUM_METRICS:
+        valid = [to_float(row.get(metric_name)) for row in rows]
+        valid = [x for x in valid if x is not None]
+        return sum(valid) if valid else None
+
+    if metric_name in RATIO_METRICS:
+        numerator, denominator = RATIO_METRICS[metric_name]
+        pairs = [(to_float(r.get(numerator)), to_float(r.get(denominator))) for r in rows]
+        pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+        den = sum(b for _, b in pairs)
+        return 100.0 * sum(a for a, _ in pairs) / den if den > 0 else None
+
+    if metric_name in {"throughput_rps", "actual_rps", "target_rps"}:
+        count_key = {"throughput_rps": "n_success", "actual_rps": "n_sent"}.get(metric_name)
+        if count_key:
+            count = sum(to_float(r.get(count_key)) or 0.0 for r in rows)
+            seconds = sum(to_float(r.get("window_sec")) or 0.0 for r in rows)
+            return count / seconds if seconds > 0 else None
+
+    if metric_name.endswith("_request_share_pct"):
+        prefix = metric_name.replace("_request_share_pct", "")
+        numerator = sum(to_float(r.get(prefix + "_request_count")) or 0 for r in rows)
+        denominator = sum(sum(to_float(r.get(f"server_{sid}_request_count")) or 0 for sid in "abc") for r in rows)
+        return numerator / denominator * 100.0 if denominator > 0 else None
+
     if metric_name == "sla_compliance_rate_pct":
         evaluated = []
 
@@ -220,6 +253,25 @@ def calculate_metric(rows, metric_name, columns):
 
     return mean(values)
 
+# Throughput, event counts and rate denominators must be aggregated over the
+# underlying requests/time, not averaged as percentages from unequal windows.
+COUNT_METRICS = {
+    "n_backend", "n_planned", "n_sent", "n_success", "n_failed", "n_completed",
+    "n_unresolved", "n_skipped", "n_sla_evaluated", "n_sla_pass",
+    "total_requests", "success_requests", "failed_requests",
+    "server_a_request_count", "server_b_request_count", "server_c_request_count",
+    "server_a_error_count", "server_b_error_count", "server_c_error_count",
+}
+SUM_METRICS = COUNT_METRICS - {"n_backend"}
+RATIO_METRICS = {
+    "error_rate_pct": ("n_failed", "n_sent"),
+    "sla_pass_rate_pct": ("n_sla_pass", "n_sla_evaluated"),
+    "completion_rate_pct": ("n_completed", "n_sent"),
+    "success_rate_pct": ("n_success", "n_sent"),
+    "unresolved_rate_pct": ("n_unresolved", "n_sent"),
+}
+
+
 def build_markdown(algorithm, workload_data, columns):
     """Tạo Markdown chỉ gồm một bảng."""
 
@@ -232,7 +284,16 @@ def build_markdown(algorithm, workload_data, columns):
         + "|"
     )
 
-    for metric_label, metric_column in METRICS:
+    reported = {name for _, name in METRICS}
+    metadata = {"benchmark_id", "scenario_id", "run_id", "repeat_index", "seed",
+                "timestamp_utc", "sample_index", "architecture", "architecture_variant",
+                "controller_policy", "model_name", "model_version", "workload", "pattern",
+                "phase", "selected_action", "notes", "sla_pass"}
+    extra_metrics = [(col.replace("_", " ").title(), col) for col in sorted(columns)
+                     if col not in reported and col not in metadata
+                     and any(to_float(r.get(col)) is not None
+                             for group in workload_data.values() for r in group)]
+    for metric_label, metric_column in METRICS + extra_metrics:
         cells = []
 
         for workload in WORKLOADS:
@@ -322,6 +383,13 @@ def parse_and_evaluate(input_path, output_dir):
 
     print(f"\nCompleted: {len(algorithms)} algorithms.")
     print(f"Output directory: {output_dir.resolve()}")
+    # Feed the measured windows into the existing weighted scoring engine.
+    try:
+        from .score_benchmark import score_csv
+    except ImportError:
+        from score_benchmark import score_csv
+    score_file = output_dir / "scores.csv"
+    print(f"Score evaluation: {score_csv(Path(input_path), score_file)} run/phase groups -> {score_file}")
 
 
 def plot_evaluation_comparison(
@@ -564,4 +632,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    plot_evaluation_comparison()
+    # Optional charts may be generated separately using plot_evaluation_comparison().

@@ -1,5 +1,5 @@
 from .balancer import LoadBalancer
-from .policy import AdaptivePolicy
+from .alb_mtt import ALBMTTBalancer, ALBMTTPolicy
 import asyncio
 import os
 import statistics
@@ -33,7 +33,13 @@ BACKENDS = {
 
 # khoi tao bo dieu phoi load balancer
 lb = LoadBalancer(list(BACKENDS.keys()))
-policy = AdaptivePolicy()
+alb_lb = ALBMTTBalancer(list(BACKENDS.keys()))
+policy = ALBMTTPolicy()
+
+
+def active_router():
+    """Use an isolated routing state for ALB-MTT; preserve fixed baselines."""
+    return alb_lb if policy.enabled else lb
 
 
 # Khoi tao Load Balancer boi Toan (dat dung sau BACKENDS)
@@ -249,7 +255,7 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
             "uptime_s": round(now - started_at, 1),
         },
         "load": dict(load_state),
-        "routing": lb.snapshot(),
+        "routing": active_router().snapshot(),
         "policy": policy.snapshot(),
         "policy_events": list(policy_events),
         "actions": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
@@ -276,9 +282,9 @@ def _apply_policy_decision(global_metrics: Optional[dict] = None) -> None:
     decision = dict(policy.last_decision)
     policy_events.append({"at": time.time(), **decision})
     if decision.get("weights"):
-        lb.set_weights(decision["weights"])
-    if policy.current_algorithm in lb.VALID_ALGORITHMS:
-        lb.set_algorithm(policy.current_algorithm)
+        alb_lb.set_weights(decision["weights"])
+    if policy.current_algorithm in alb_lb.VALID_ALGORITHMS:
+        alb_lb.set_algorithm(policy.current_algorithm)
 
 
 def _update_adaptation_stability() -> None:
@@ -287,7 +293,7 @@ def _update_adaptation_stability() -> None:
         return
     if policy.decisions <= adaptation_state.get("decision_count_at_start", 0):
         return
-    signature = (policy.current_algorithm, tuple(sorted(lb.get_weights().items())))
+    signature = (policy.current_algorithm, tuple(sorted(alb_lb.get_weights().items())))
     if signature == adaptation_state.get("stable_signature"):
         adaptation_state["stable_samples"] += 1
     else:
@@ -298,7 +304,7 @@ def _update_adaptation_stability() -> None:
         adaptation_state["at_events"].append({
             "phase": adaptation_state.get("phase"), "started_at": started,
             "completed_at": completed, "duration_ms": round((completed-started)*1000, 3),
-            "algorithm": policy.current_algorithm, "weights": lb.get_weights(),
+            "algorithm": policy.current_algorithm, "weights": alb_lb.get_weights(),
             "stable_samples": adaptation_state["stable_samples"],
         })
         del adaptation_state["at_events"][:-100]
@@ -382,9 +388,10 @@ def benchmark_phase_transition(body: PhaseTransitionRequest):
 
 def select_backend() -> str:
     # Policy decisions are refreshed by the 1-second sampler, not per request.
-    if policy.enabled and policy.current_algorithm in lb.VALID_ALGORITHMS:
-        lb.set_algorithm(policy.current_algorithm)
-    return lb.select(server_remote_metrics)
+    router = active_router()
+    if policy.enabled and policy.current_algorithm in router.VALID_ALGORITHMS:
+        router.set_algorithm(policy.current_algorithm)
+    return router.select(server_remote_metrics)
 
 
 class PolicyRequest(BaseModel):
@@ -396,12 +403,14 @@ def set_auto_policy(body: PolicyRequest):
     policy.set_enabled(body.enabled)
     if body.enabled:
         policy.current_algorithm = lb.algorithm
-    return {"status": "success", **policy.snapshot(), **lb.snapshot()}
+        alb_lb.set_algorithm(lb.algorithm)
+        alb_lb.set_weights(lb.get_weights())
+    return {"status": "success", **policy.snapshot(), **active_router().snapshot()}
 
 
 @app.get("/policy/auto")
 def get_auto_policy():
-    return {**policy.snapshot(), **lb.snapshot()}
+    return {**policy.snapshot(), **active_router().snapshot()}
 
 @app.post("/algorithm/{name}")
 def set_algorithm(name: str):
@@ -426,6 +435,7 @@ def get_algorithm():
 @app.post("/benchmark/seed/{seed}")
 def set_benchmark_seed(seed: int):
     lb.set_seed(seed)
+    alb_lb.set_seed(seed)
     return {"seed": seed, "ok": True}
 
 
@@ -464,7 +474,7 @@ def get_action_state():
     return {
         "supported_actions": ["SET_ALGORITHM", "SET_WEIGHTS", "SCALE_OUT", "SCALE_IN"],
         "weights": lb.get_weights(),
-        "routing": lb.snapshot(),
+        "routing": active_router().snapshot(),
         "scale": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
         "recent_actions": list(action_events),
     }
@@ -646,18 +656,19 @@ async def work(body: WorkRequest):
     active_requests += 1
     server_id = None
     ok = False
-    selected_algorithm = lb.algorithm
-    selected_strategy = lb.last_strategy
+    router = active_router()
+    selected_algorithm = router.algorithm
+    selected_strategy = router.last_strategy
     selected_policy_action = dict(policy.last_decision)
     lb_started = False
     try:
         server_id = select_backend()
         if server_id not in BACKENDS or not server_remote_metrics[server_id]["online"]:
             raise HTTPException(status_code=503, detail="No healthy backend available")
-        selected_algorithm = lb.algorithm
-        selected_strategy = lb.last_strategy
+        selected_algorithm = router.algorithm
+        selected_strategy = router.last_strategy
         selected_policy_action = dict(policy.last_decision)
-        lb.record_start(server_id)
+        router.record_start(server_id)
         lb_started = True
         server_active_requests[server_id] += 1
         server_totals[server_id]["requests"] += 1
@@ -705,7 +716,7 @@ async def work(body: WorkRequest):
             if server_id in server_totals:
                 server_totals[server_id]["failed"] += 1
         if lb_started:
-            lb.record_finish(server_id, elapsed)
+            router.record_finish(server_id, elapsed)
             server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
         active_requests = max(0, active_requests - 1)
 
@@ -877,9 +888,11 @@ async def reset_experiment():
         server_active_requests[server_id] = 0
         server_totals[server_id] = {"requests": 0, "successful": 0, "failed": 0}
     lb.reset_stats()
+    alb_lb.reset_stats()
     # Every benchmark repetition starts with equal WRR weights so a previous
     # ALB-MTT run cannot leak its learned distribution into another baseline.
     lb.set_weights({server_id: 1 for server_id in BACKENDS})
+    alb_lb.set_weights({server_id: 1 for server_id in BACKENDS})
     adaptation_state.update({
         "change_at": None, "phase": None, "stable_signature": None,
         "stable_samples": 0, "decision_count_at_start": 0,
