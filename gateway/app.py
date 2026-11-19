@@ -275,8 +275,6 @@ def _apply_policy_decision(global_metrics: Optional[dict] = None) -> None:
         return
     previous_samples = policy.decisions
     backend_metrics = {sid: server_snapshot(sid) for sid in BACKENDS}
-    # ALB-MTT owns its telemetry; the fixed baseline router is untouched.
-    alb_lb.update_telemetry(backend_metrics)
     policy.observe(backend_metrics, global_metrics or _event_metrics(request_events))
     if policy.decisions == previous_samples:
         return
@@ -388,13 +386,12 @@ def benchmark_phase_transition(body: PhaseTransitionRequest):
     return {"tracked": True, "phase": body.phase, "started_at": body.started_at}
 
 
-def select_backend(workload: str = "default") -> str:
-    # Slow policy/weight decisions come from the 1-second sampler.  ALB-MTT's
-    # predictive decision uses *current* in-flight requests on every /work.
+def select_backend() -> str:
+    # Policy decisions are refreshed by the 1-second sampler, not per request.
     router = active_router()
-    if policy.enabled:
-        return alb_lb.select(server_remote_metrics, workload=workload)
-    return lb.select(server_remote_metrics)
+    if policy.enabled and policy.current_algorithm in router.VALID_ALGORITHMS:
+        router.set_algorithm(policy.current_algorithm)
+    return router.select(server_remote_metrics)
 
 
 class PolicyRequest(BaseModel):
@@ -405,10 +402,9 @@ class PolicyRequest(BaseModel):
 def set_auto_policy(body: PolicyRequest):
     policy.set_enabled(body.enabled)
     if body.enabled:
-        # Start predictive routing immediately; do not inherit another baseline's
-        # algorithm/weights or wait for several sampler confirmations.
-        alb_lb.set_algorithm(policy.current_algorithm)
-        alb_lb.set_weights({backend: 1 for backend in BACKENDS})
+        policy.current_algorithm = lb.algorithm
+        alb_lb.set_algorithm(lb.algorithm)
+        alb_lb.set_weights(lb.get_weights())
     return {"status": "success", **policy.snapshot(), **active_router().snapshot()}
 
 
@@ -665,18 +661,14 @@ async def work(body: WorkRequest):
     selected_strategy = router.last_strategy
     selected_policy_action = dict(policy.last_decision)
     lb_started = False
-    backend_processing_sec = None
     try:
-        server_id = select_backend(body.workload)
+        server_id = select_backend()
         if server_id not in BACKENDS or not server_remote_metrics[server_id]["online"]:
             raise HTTPException(status_code=503, detail="No healthy backend available")
         selected_algorithm = router.algorithm
         selected_strategy = router.last_strategy
         selected_policy_action = dict(policy.last_decision)
-        if router is alb_lb:
-            router.record_start(server_id, workload=body.workload)
-        else:
-            router.record_start(server_id)
+        router.record_start(server_id)
         lb_started = True
         server_active_requests[server_id] += 1
         server_totals[server_id]["requests"] += 1
@@ -688,13 +680,6 @@ async def work(body: WorkRequest):
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text, headers={"X-Backend-ID": server_id})
         data = response.json()
-        if router is alb_lb and isinstance(data, dict):
-            try:
-                processing_ms = float(data.get("processing_time_ms"))
-                if 0 < processing_ms < float("inf"):
-                    backend_processing_sec = processing_ms / 1000.0
-            except (TypeError, ValueError):
-                pass
         ok = True
         return {
             **data,
@@ -731,13 +716,7 @@ async def work(body: WorkRequest):
             if server_id in server_totals:
                 server_totals[server_id]["failed"] += 1
         if lb_started:
-            if router is alb_lb:
-                router.record_finish(
-                    server_id, elapsed, workload=body.workload,
-                    success=ok, processing_time_sec=backend_processing_sec,
-                )
-            else:
-                router.record_finish(server_id, elapsed)
+            router.record_finish(server_id, elapsed)
             server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
         active_requests = max(0, active_requests - 1)
 
