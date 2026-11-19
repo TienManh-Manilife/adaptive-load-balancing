@@ -631,5 +631,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
-    # Optional charts may be generated separately using plot_evaluation_comparison().
+    # main()
+    plot_evaluation_comparison()
