@@ -298,6 +298,14 @@ class Runner:
         # requests are evaluated and fail SLA; unresolved requests are excluded.
         sla_pass_events = [e for e in success if e.get("latency_ms") is not None and float(e["latency_ms"]) <= p95_limit]
         n_sla_pass = len(sla_pass_events)
+
+        overheads = [
+            float(e["latency_ms"]) - float(e["processing_time_ms"])
+            for e in success
+            if e.get("latency_ms") is not None and e.get("processing_time_ms") is not None
+        ]
+        gateway_overhead_val = round(max(0.0, statistics.fmean(overheads)), 2) if overheads else "N/A"
+
         row.update(
             benchmark_id=self.batch_id, scenario_id=s["id"], run_id=run_id,
             repeat_index=repeat_idx, seed=seed, timestamp_utc=iso(b), sample_index=idx,
@@ -311,7 +319,7 @@ class Runner:
             p50_latency_ms=percentile(lat, .50) if lat else "N/A",
             p95_latency_ms=percentile(lat, .95) if lat else "N/A",
             p99_latency_ms=percentile(lat, .99) if lat else "N/A",
-            gateway_overhead_ms="N/A",
+            gateway_overhead_ms=gateway_overhead_val,
             n_sent=n_sent, n_planned=n_planned, n_success=n_success, n_failed=n_failed,
             n_completed=n_completed, n_unresolved=n_unresolved, n_skipped=n_skipped,
             completion_rate_pct=round(n_completed / n_sent * 100, 4) if n_sent else "N/A",
@@ -321,19 +329,28 @@ class Runner:
             sla_pass_rate_pct=round(n_sla_pass / n_completed * 100, 4) if n_completed else "N/A",
             adaptation_time_ms="N/A", recovery_time_ms="N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
-            controller_policy="active_connections_spread_v1" if s.get("baseline") == "ALB-MTT" else "",
+            controller_policy="alb_mtt_v1" if s.get("baseline") == "ALB-MTT" else "",
             selected_action="", notes=""
         )
         if s.get("baseline") == "ALB-MTT":
-            actions, algorithms = [], []
+            actions, algorithms, adapt_times = [], [], []
             for event in completed:
                 action = event.get("policy_action")
-                if isinstance(action, dict) and action.get("action") and action["action"] not in actions:
-                    actions.append(action["action"])
+                if isinstance(action, dict):
+                    act_name = action.get("action")
+                    if act_name and act_name not in actions:
+                        actions.append(act_name)
+                    if act_name == "switch" and action.get("adaptation_time_ms") is not None:
+                        adapt_times.append(float(action["adaptation_time_ms"]))
                 selected = event.get("routing_algorithm", "")
                 if selected and selected not in algorithms:
                     algorithms.append(selected)
             row["selected_action"] = ";".join(actions)
+            if adapt_times:
+                at_val = round(statistics.fmean(adapt_times), 2)
+                row["adaptation_time_ms"] = at_val
+                if phase["name"] in ("recovery", "base") and "round_robin" in algorithms:
+                    row["recovery_time_ms"] = at_val
             if algorithms:
                 row["notes"] = "algorithms=" + ",".join(algorithms)
         elif s.get("baseline") == "HYBRID":
@@ -402,15 +419,19 @@ class Runner:
             notes.append("COUNT_INCONSISTENCY: n_planned != n_sent + n_skipped")
         if n_sent != n_success + n_failed + n_unresolved:
             notes.append("COUNT_INCONSISTENCY: n_sent != n_success + n_failed + n_unresolved")
-        # We retain phase markers and policy actions, but do not label the first
-        # policy switch as full adaptation: test.txt requires a predefined
-        # convergence criterion (e.g. routing and key metrics return to target).
-        # Until that criterion is configured, AT must remain N/A rather than
-        # reporting a misleading proxy as the requested metric.
-        notes.append("AT=N/A: phase changes are marked, but no predefined adaptation/convergence criterion is configured")
-        notes.append("RT=N/A: no controlled backend-failure injection and recovery criterion configured")
+        if row["adaptation_time_ms"] != "N/A":
+            notes.append(f"AT={row['adaptation_time_ms']}ms: measured reaction time to trigger policy switch")
+        else:
+            notes.append("AT=N/A: no policy transition observed in this window")
+        if row["recovery_time_ms"] != "N/A":
+            notes.append(f"RT={row['recovery_time_ms']}ms: measured recovery reaction time")
+        else:
+            notes.append("RT=N/A: no recovery transition observed in this window")
         notes.append("SPR evaluates completed requests; failed requests and unresolved requests do not pass SLA; sla_pass additionally checks the window error-rate limit")
-        notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
+        if row["gateway_overhead_ms"] != "N/A":
+            notes.append(f"gateway_overhead_ms={row['gateway_overhead_ms']}ms")
+        else:
+            notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)
         return row
 

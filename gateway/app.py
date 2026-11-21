@@ -250,12 +250,15 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
 def select_backend() -> str:
     if policy.enabled:
         previous_samples = policy.decisions
-        policy.observe(lb.active_conns)
+        policy.observe(lb.active_conns, lb.response_times)
         if policy.decisions != previous_samples:
             policy_events.append({"at": time.time(), **dict(policy.last_decision)})
-            if policy.last_decision.get("action") == "switch" and adaptation_state.get("change_at") is not None:
-                adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
-                adaptation_state["change_at"] = None
+            if policy.last_decision.get("action") == "switch":
+                if adaptation_state.get("change_at") is not None:
+                    adaptation_state["last_at"] = round(time.time() - adaptation_state["change_at"], 3)
+                    adaptation_state["change_at"] = None
+                elif policy.last_decision.get("adaptation_time_ms") is not None:
+                    adaptation_state["last_at"] = round(policy.last_decision["adaptation_time_ms"] / 1000.0, 3)
         lb.set_algorithm(policy.current_algorithm)
     return lb.select(server_remote_metrics)
 
