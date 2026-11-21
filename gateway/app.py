@@ -269,13 +269,33 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
 
 # Routing integration point for Person 3
 # ---------------------------------------------------------------------------
-def _apply_policy_decision(global_metrics: Optional[dict] = None) -> None:
+def _apply_policy_decision(backend_metrics=None) -> None:
     """Evaluate the latest sampled telemetry and apply its routing controls."""
     if not policy.enabled:
         return
     previous_samples = policy.decisions
-    backend_metrics = {sid: server_snapshot(sid) for sid in BACKENDS}
-    policy.observe(backend_metrics, global_metrics or _event_metrics(request_events))
+    if backend_metrics is None:
+        backend_metrics = {sid: server_snapshot(sid) for sid in BACKENDS}
+    # Use recent completions for routing feedback. Dashboard metrics describe
+    # the entire experiment and would carry old overload into the recovery phase.
+    cutoff = time.time() - WINDOW_SECONDS
+    recent_metrics = {}
+    for sid, snapshot in backend_metrics.items():
+        latencies = []
+        failures = count = 0
+        for event in reversed(server_events[sid]):
+            if event["at"] < cutoff:
+                break
+            count += 1
+            if event["ok"]:
+                latencies.append(event["latency_ms"])
+            else:
+                failures += 1
+        recent_metrics[sid] = {**snapshot,
+                               "l_avg": statistics.fmean(latencies) if latencies else None,
+                               "er": 100 * failures / count if count else None}
+    alb_lb.update_telemetry(backend_metrics)
+    policy.observe(recent_metrics)
     if policy.decisions == previous_samples:
         return
 
@@ -386,11 +406,11 @@ def benchmark_phase_transition(body: PhaseTransitionRequest):
     return {"tracked": True, "phase": body.phase, "started_at": body.started_at}
 
 
-def select_backend() -> str:
+def select_backend(workload="light", router=None) -> str:
     # Policy decisions are refreshed by the 1-second sampler, not per request.
-    router = active_router()
-    if policy.enabled and policy.current_algorithm in router.VALID_ALGORITHMS:
-        router.set_algorithm(policy.current_algorithm)
+    router = router if router is not None else active_router()
+    if router is alb_lb:
+        return router.select(server_remote_metrics, workload)
     return router.select(server_remote_metrics)
 
 
@@ -399,12 +419,11 @@ class PolicyRequest(BaseModel):
 
 
 @app.post("/policy/auto")
-def set_auto_policy(body: PolicyRequest):
+async def set_auto_policy(body: PolicyRequest):
     policy.set_enabled(body.enabled)
     if body.enabled:
-        policy.current_algorithm = lb.algorithm
-        alb_lb.set_algorithm(lb.algorithm)
-        alb_lb.set_weights(lb.get_weights())
+        alb_lb.set_algorithm(policy.current_algorithm)
+        _apply_policy_decision()
     return {"status": "success", **policy.snapshot(), **active_router().snapshot()}
 
 
@@ -591,15 +610,7 @@ async def startup_tasks():
                     return_exceptions=True,
                 )
                 snap = metrics_snapshot(include_history=False)
-                _apply_policy_decision({
-                    "l_avg": snap.get("l_avg"),
-                    "l_95": snap.get("l_95"),
-                    "l_99": snap.get("l_99"),
-                    "er": snap.get("er"),
-                    "tp": snap.get("tp"),
-                    "spr": snap.get("spr"),
-                    "li": snap.get("li"),
-                })
+                _apply_policy_decision(snap["servers"])
                 _update_adaptation_stability()
                 _update_recovery_stability()
                 metric_history.append({
@@ -661,14 +672,20 @@ async def work(body: WorkRequest):
     selected_strategy = router.last_strategy
     selected_policy_action = dict(policy.last_decision)
     lb_started = False
+    processing_time = None
+    probe = False
     try:
-        server_id = select_backend()
+        server_id = select_backend(body.workload, router)
         if server_id not in BACKENDS or not server_remote_metrics[server_id]["online"]:
             raise HTTPException(status_code=503, detail="No healthy backend available")
         selected_algorithm = router.algorithm
         selected_strategy = router.last_strategy
         selected_policy_action = dict(policy.last_decision)
-        router.record_start(server_id)
+        if router is alb_lb:
+            router.record_start(server_id, body.workload)
+            probe = router.is_recovery_probe(server_id)
+        else:
+            router.record_start(server_id)
         lb_started = True
         server_active_requests[server_id] += 1
         server_totals[server_id]["requests"] += 1
@@ -680,6 +697,7 @@ async def work(body: WorkRequest):
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text, headers={"X-Backend-ID": server_id})
         data = response.json()
+        processing_time = data.get("processing_time_sec")
         ok = True
         return {
             **data,
@@ -716,7 +734,11 @@ async def work(body: WorkRequest):
             if server_id in server_totals:
                 server_totals[server_id]["failed"] += 1
         if lb_started:
-            router.record_finish(server_id, elapsed)
+            if router is alb_lb:
+                router.record_finish(server_id, elapsed, workload=body.workload,
+                                     processing_time_sec=processing_time, success=ok, probe=probe)
+            else:
+                router.record_finish(server_id, elapsed)
             server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)
         active_requests = max(0, active_requests - 1)
 

@@ -235,6 +235,9 @@ class Runner:
                 actual = self.post_gateway("/policy/auto", json={"enabled": True})
                 if not actual.get("enabled"):
                     raise RuntimeError(f"Adaptive policy did not enable: {actual}")
+                self.controller_policy = actual.get("policy_version")
+                if not self.controller_policy:
+                    raise RuntimeError("Gateway did not identify the active ALB-MTT policy")
             else:
                 # Always disable the adaptive controller for fixed baselines.
                 self.post_gateway("/policy/auto", json={"enabled": False})
@@ -394,7 +397,7 @@ class Runner:
             adaptation_time_ms=round(statistics.fmean(at_values), 3) if at_values else "N/A",
             recovery_time_ms=round(statistics.fmean(rt_values), 3) if rt_values else "N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
-            controller_policy="multi_metric_adaptive_wrr_v1" if s.get("baseline") == "ALB-MTT" else "",
+            controller_policy=self.controller_policy if s.get("baseline") == "ALB-MTT" else "",
             selected_action="", notes=""
         )
         if s.get("baseline") == "ALB-MTT":
