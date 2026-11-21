@@ -35,8 +35,10 @@ def average(rows, name):
 
 def total(rows, name):
     vals = [num(row.get(name)) for row in rows]
-    vals = [v for v in vals if v is not None]
-    return sum(vals) if vals else None
+    # A missing count in any window must invalidate the run-level count.
+    if not vals or any(v is None for v in vals):
+        return None
+    return sum(vals)
 
 
 def ratio(rows, numerator, denominator):
@@ -49,6 +51,7 @@ def aggregate_windows(rows):
     row = rows[0]
     duration = total(rows, "window_sec")
     n_success, n_sent = total(rows, "n_success"), total(rows, "n_sent")
+    n_failed = total(rows, "n_failed")
     tp = n_success / duration if duration and n_success is not None else None
     target = average(rows, "target_rps")
     sla_flags = [str(r.get("sla_pass", "")).strip().lower() for r in rows]
@@ -64,7 +67,10 @@ def aggregate_windows(rows):
         "scenario_id": row.get("scenario_id", ""),
         "architecture_variant": row.get("architecture_variant", ""),
         "scenario_family": row.get("pattern", ""),
-        "workload": row.get("workload", ""),
+        "workload": (
+            "Failure" if str(row.get("scenario_id", "")).lower().endswith("_failure")
+            else row.get("workload", "")
+        ),
         "phase": row.get("phase", ""),
         "target_rps": target,
         "throughput_rps": tp,
@@ -73,7 +79,7 @@ def aggregate_windows(rows):
             if n_success and all(num(r.get("avg_latency_ms")) is not None or (num(r.get("n_success")) or 0) == 0 for r in rows) else None,
         "mean_window_p95_ms": average(rows, "p95_latency_ms"),
         "mean_window_p99_ms": average(rows, "p99_latency_ms"),
-        "error_rate_pct": (100 * total(rows, "n_failed") / n_sent) if n_sent else None,
+        "error_rate_pct": (100 * n_failed / n_sent) if n_sent and n_failed is not None else None,
         "cpu_pct": average(rows, "system_cpu_avg_pct"),
         "ram_pct": average(rows, "system_ram_avg_pct"),
         "overall_request_imbalance_pct": average(rows, "request_imbalance_pct"),
@@ -85,7 +91,7 @@ def aggregate_windows(rows):
         "sla_error_limit_pct": average(rows, "sla_error_limit_pct"),
         "n_sent": n_sent,
         "n_success": n_success,
-        "n_failed": total(rows, "n_failed"),
+        "n_failed": n_failed,
         "n_planned": total(rows, "n_planned"),
         "n_unresolved": total(rows, "n_unresolved"),
         "n_skipped": total(rows, "n_skipped"),
@@ -109,7 +115,11 @@ def score_csv(input_path: Path, output_path: Path):
         e["scenario_family"] = e["scenario_family"] + ":" + e["phase"]
     ranked = rerank(entries)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    header = list(entries[0]) + ["composite_score", "score_coverage_pct", "sla_status", "sla_eligible", "comparison_group", "rank", "normalized_scores"]
+    header = list(entries[0]) + [
+        "composite_score", "composite_score_all_available", "score_coverage_pct",
+        "comparison_score_coverage_pct", "sla_status", "sla_eligible",
+        "comparison_group", "rank", "normalized_scores",
+    ]
     with output_path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
         writer.writeheader()

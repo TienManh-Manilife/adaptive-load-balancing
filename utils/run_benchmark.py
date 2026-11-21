@@ -1,6 +1,6 @@
 """Independent, multi-architecture benchmark for the Cloud_AI project.
 
-The current 91-column CSV schema and scenarios.txt are validated explicitly.
+The current 92-column CSV schema and scenarios.txt are validated explicitly.
 Traffic is sent by utils.load_generator in another process directly to the
 selected architecture; backend metrics are sampled directly from A/B/C, never
 inferred from Basic Gateway's request counters for Nginx/HAProxy.
@@ -153,8 +153,9 @@ class Runner:
                 header = next(csv.reader(file))
             if header != CSV_COLUMNS:
                 raise ValueError("Existing CSV has incompatible schema; select another --output path. No data modified.")
-            if self.out.resolve() == DEFAULT_OUTPUT_PATH.resolve() and not self.args.resume:
-                raise ValueError("Default CSV already exists; use --resume to continue it, or choose another --output path.")
+            if not self.args.resume:
+                raise ValueError("Output CSV already exists; use --resume for an identical run plan, "
+                                 "or choose a fresh --output path. Existing data was not modified.")
         else:
             with self.out.open("w", newline="", encoding="utf-8-sig") as file:
                 csv.writer(file).writerow(CSV_COLUMNS)
@@ -258,6 +259,42 @@ class Runner:
         candidates = [snap for ts, snap in samples if ts <= end + .05]
         return candidates[-1] if candidates else (samples[0][1] if samples else {})
 
+    @staticmethod
+    def measured_recovery_events(events, backend_id):
+        """RT: injected outage start -> fifth consecutive post-restore success on failed backend.
+
+        Use traffic events instead of Gateway telemetry so Basic, Nginx and
+        HAProxy are measured with identical semantics. No proof => no RT.
+        """
+        starts = [e for e in events if e.get("type") == "failure_started"
+                  and e.get("backend") == backend_id]
+        restores = [e for e in events if e.get("type") == "failure_restored"
+                    and e.get("backend") == backend_id]
+        if len(starts) != 1 or len(restores) != 1:
+            return []
+        start, restored = float(starts[0]["at"]), float(restores[0]["at"])
+        if restored <= start:
+            return []
+        attempts = sorted(
+            (e for e in events if e.get("type") == "request"
+             and e.get("server_id") == backend_id
+             and e.get("sent_at") is not None
+             and float(e["sent_at"]) >= restored
+             and e.get("completed_at") is not None),
+            key=lambda e: (float(e["completed_at"]), float(e["sent_at"])),
+        )
+        streak = 0
+        for event in attempts:
+            streak = streak + 1 if event.get("ok") is True else 0
+            if streak == 5:
+                finished = float(event["completed_at"])
+                return [{"backend": backend_id, "started_at": start,
+                         "recovery_started_at": restored,
+                         "completed_at": finished,
+                         "duration_ms": round((finished - start) * 1000, 3),
+                         "stable_successes": 5}]
+        return []
+
     def row(self, s, arch, variant, run_id, repeat_idx, seed, idx, phase, a, b, events, samples, skipped):
         """One-second record. Requests are assigned to the window in which they were sent."""
         duration = max(0.0, b - a)
@@ -294,24 +331,25 @@ class Runner:
         run_phase_starts = [float(e["started_at"]) for e in events
                             if e.get("type") == "phase" and e.get("started_at") is not None]
         run_started_at = min(run_phase_starts) if run_phase_starts else a
-        at_events, gateway_rt_events = [], []
+        at_events = []
         for _, sample in samples:
             gateway = sample.get("gateway", {}) if isinstance(sample, dict) else {}
             for event in gateway.get("adaptation_events", []):
                 if event not in at_events:
                     at_events.append(event)
-            for event in gateway.get("recovery_events", []):
-                if event not in gateway_rt_events:
-                    gateway_rt_events.append(event)
+        if s.get("baseline") != "ALB-MTT":
+            at_events = []  # Fixed baselines have no adaptive controller.
         at_values = [float(e["duration_ms"]) for e in at_events
                      if e.get("started_at") is not None
                      and float(e["started_at"]) >= run_started_at
                      and e.get("completed_at") is not None
                      and a <= float(e["completed_at"]) < b]
-        # Gateway RT requires failed backend online, fresh telemetry and a
-        # five-success streak. Global success streak alone would incorrectly
-        # count requests served by unaffected backends as backend recovery.
-        rt_values = [float(e["duration_ms"]) for e in gateway_rt_events
+        # All architectures use identical failure-injection and recovery
+        # evidence. Count only successful responses from the restored backend.
+        rt_events = self.measured_recovery_events(
+            events, str(s.get("failure_backend", "A")).upper()
+        ) if s.get("failure_after_seconds") is not None else []
+        rt_values = [float(e["duration_ms"]) for e in rt_events
                      if e.get("started_at") is not None
                      and float(e["started_at"]) >= run_started_at
                      and e.get("completed_at") is not None
@@ -320,8 +358,8 @@ class Runner:
         p95_limit = float(s.get("sla_p95_limit_ms", 300))
         error_limit = float(s.get("sla_error_limit_pct", 1))
         n_success, n_failed = len(success), len(failed)
-        # SLA is evaluated only for requests with a terminal result. Failed
-        # requests are evaluated and fail SLA; unresolved requests are excluded.
+        # Evaluate SLA against ALL sent requests, including failures and
+        # unresolved requests. Otherwise timeouts could artificially boost SPR.
         sla_pass_events = [e for e in success if e.get("latency_ms") is not None and float(e["latency_ms"]) <= p95_limit]
         n_sla_pass = len(sla_pass_events)
         row.update(
@@ -351,8 +389,8 @@ class Runner:
             completion_rate_pct=round(n_completed / n_sent * 100, 4) if n_sent else "N/A",
             success_rate_pct=round(n_success / n_sent * 100, 4) if n_sent else "N/A",
             unresolved_rate_pct=round(n_unresolved / n_sent * 100, 4) if n_sent else "N/A",
-            n_sla_evaluated=n_completed, n_sla_pass=n_sla_pass,
-            sla_pass_rate_pct=round(n_sla_pass / n_completed * 100, 4) if n_completed else "N/A",
+            n_sla_evaluated=n_sent, n_sla_pass=n_sla_pass,
+            sla_pass_rate_pct=round(n_sla_pass / n_sent * 100, 4) if n_sent else "N/A",
             adaptation_time_ms=round(statistics.fmean(at_values), 3) if at_values else "N/A",
             recovery_time_ms=round(statistics.fmean(rt_values), 3) if rt_values else "N/A",
             sla_p95_limit_ms=p95_limit, sla_error_limit_pct=error_limit,
@@ -434,12 +472,18 @@ class Runner:
 
         row["system_cpu_avg_pct"] = round(statistics.fmean(cpu_values), 3) if cpu_values else "N/A"
         row["system_ram_avg_pct"] = round(statistics.fmean(ram_pct_values), 3) if ram_pct_values else "N/A"
-        row["request_imbalance_pct"] = round((max(routed_counts)-min(routed_counts))/(sum(routed_counts)/3)*100, 3) if sum(routed_counts) else "N/A"
+        row["request_imbalance_pct"] = round(
+            (max(routed_counts) - min(routed_counts)) / sum(routed_counts) * 100, 3
+        ) if sum(routed_counts) else "N/A"
         mean_routed = statistics.fmean(routed_counts) if routed_counts else 0
         row["load_imbalance_cv"] = round(statistics.pstdev(routed_counts)/mean_routed, 6) if mean_routed else "N/A"
-        row["sla_pass"] = str(bool(lat) and row["p95_latency_ms"] != "N/A"
-                               and float(row["p95_latency_ms"]) <= p95_limit
-                               and (n_failed/n_sent*100 if n_sent else 0) <= error_limit).lower() if n_sent else "N/A"
+        row["sla_pass"] = (
+            str(bool(lat) and row["p95_latency_ms"] != "N/A"
+                and float(row["p95_latency_ms"]) <= p95_limit
+                and (n_failed / n_sent * 100) <= error_limit
+                and n_unresolved == 0).lower()
+            if n_sent else "N/A"
+        )
         notes = [row["notes"]] if row["notes"] else []
         if skipped: notes.append(f"generator_skipped_slots={skipped}")
         if not backend_snap or any(sid not in backend_snap for sid in "ABC"):
@@ -455,8 +499,8 @@ class Runner:
         if row["adaptation_time_ms"] == "N/A":
             notes.append("AT=N/A: no completed adaptive-policy convergence event in this window (3 identical algorithm/weight samples required)")
         if row["recovery_time_ms"] == "N/A":
-            notes.append("RT=N/A: no confirmed gateway recovery event for injected backend in this window")
-        notes.append("SPR evaluates completed requests; failed requests and unresolved requests do not pass SLA; sla_pass additionally checks the window error-rate limit")
+            notes.append("RT=N/A: no confirmed 5-success recovery event on injected backend in this window")
+        notes.append("SPR evaluates all sent requests; failed and unresolved requests never pass SLA; sla_pass additionally checks the window error-rate limit and unresolved count")
         notes.append("gateway_overhead_ms=N/A: end-to-end latency cannot isolate gateway overhead")
         row["notes"] = "; ".join(notes)
         return row
@@ -475,7 +519,7 @@ class Runner:
                       "workload": s.get("backend_workload", "medium"),
                       "payload_size": int(s.get("payload_size", 100)), "phases": schedule,
                       "max_pending": self.args.max_pending,
-                      "control_url": self.urls["basic"],
+                      "control_url": self.urls["basic"] if algo == "alb_mtt" and arch == "basic" else "",
                       "failure_backend_url": (self.backend_urls.get(str(s.get("failure_backend", "A")).upper())
                                                if s.get("failure_after_seconds") is not None else None),
                       "failure_backend_id": str(s.get("failure_backend", "A")).upper(),
@@ -515,7 +559,21 @@ class Runner:
                     raise RuntimeError("Missing phase/finish records: incomplete benchmark")
                 if int(finish["sent"]) != int(finish["successful"]) + int(finish["failed"]):
                     raise RuntimeError("Producer count mismatch")
-                if any(not e.get("server_id") in "ABC" for e in measured_requests if e["ok"]):
+                all_slots = [e for e in events if e.get("type") == "slot"]
+                all_requests = [e for e in events if e.get("type") == "request"]
+                if (len(all_requests) != int(finish["sent"])
+                        or sum(bool(e.get("sent")) for e in all_slots) != int(finish["sent"])
+                        or sum(not bool(e.get("sent")) for e in all_slots) != int(finish["skipped"])):
+                    raise RuntimeError("Producer event/slot accounting mismatch")
+                if s.get("failure_after_seconds") is not None:
+                    backend_id = str(s.get("failure_backend", "A")).upper()
+                    if (any(e.get("type") == "failure_injection_error" for e in events)
+                            or len([e for e in events if e.get("type") == "failure_started"
+                                    and e.get("backend") == backend_id]) != 1
+                            or len([e for e in events if e.get("type") == "failure_restored"
+                                    and e.get("backend") == backend_id]) != 1):
+                        raise RuntimeError("Failure injection/restoration not verified; refusing invalid benchmark")
+                if any(e.get("server_id") not in ("A", "B", "C") for e in measured_requests if e["ok"]):
                     raise RuntimeError("Successful responses missing backend identity")
                 if not samples:
                     raise RuntimeError("No backend metric samples")
@@ -548,6 +606,9 @@ class Runner:
                         idx += 1
 
                 accounted_sent = sum(int(r["n_sent"]) for r in rows)
+                measured_slots = [e for e in all_slots if e.get("phase_sent") != "warmup"]
+                if sum(int(r["n_planned"]) for r in rows) != len(measured_slots):
+                    raise RuntimeError("Lost planned-slot accounting across measurement windows")
                 if accounted_sent != len(measured_requests):
                     raise RuntimeError(
                         f"Lost sent-request accounting: window cohorts={accounted_sent}, "
@@ -595,8 +656,33 @@ class Runner:
             if phase == "drain":
                 continue
             observed[phase] = observed.get(phase, 0) + 1
+        if observed != expected:
+            return False
 
-        return observed == expected
+        # Count and window integrity matter as much as window count. A partially
+        # written CSV can have every phase represented but contain duplicate,
+        # missing, or truncated records and must not be skipped by --resume.
+        try:
+            indices = [int(row["sample_index"]) for row in rows]
+            if sorted(indices) != list(range(1, len(rows) + 1)):
+                return False
+            expected_phases = {phase["name"]: phase for phase in phases_for(scenario, self.args.duration)}
+            for phase_name, phase in expected_phases.items():
+                phase_rows = [r for r in rows if r.get("phase") == phase_name]
+                if not math.isclose(sum(float(r["window_sec"]) for r in phase_rows),
+                                    phase["duration"], rel_tol=0, abs_tol=1e-3):
+                    return False
+                if any(not math.isclose(float(r["target_rps"]), phase["rps"], rel_tol=0, abs_tol=1e-3)
+                       for r in phase_rows):
+                    return False
+            for row in rows:
+                if (int(row["n_planned"]) != int(row["n_sent"]) + int(row["n_skipped"])
+                        or int(row["n_sent"]) != int(row["n_success"]) + int(row["n_failed"]) + int(row["n_unresolved"])
+                        or int(row["n_completed"]) != int(row["n_success"]) + int(row["n_failed"])):
+                    return False
+        except (KeyError, ValueError, TypeError):
+            return False
+        return True
 
     def completed_run_keys(self, scenarios):
         """Read the existing CSV and return completed logical run keys.
@@ -654,8 +740,12 @@ class Runner:
         print(f"[RESUME] Existing CSV: {len(by_run_id)} run_id(s), "
               f"{len(complete)} complete logical run(s).")
         if incomplete:
-            print(f"[RESUME][WARN] {len(incomplete)} incomplete run_id(s) detected. "
-                  "They are NOT considered complete and will be rerun.")
+            raise RuntimeError(
+                f"Cannot safely --resume: {len(incomplete)} incomplete run_id(s) "
+                f"({', '.join(incomplete[:5])}). Append-only reruns would double-count "
+                "these runs in evaluation. Keep the CSV intact and choose a fresh "
+                "--output, or manually repair the incomplete runs before resuming."
+            )
         return complete
 
     def close(self):

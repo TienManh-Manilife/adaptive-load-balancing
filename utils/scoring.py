@@ -428,7 +428,9 @@ def rerank(entries: Sequence[Dict[str, Any]],
     list[dict]
         Bản sao entries, mỗi entry được thêm:
         - ``"normalized_scores"``: dict metric -> score 0-100
-        - ``"composite_score"``: float 0-100 | None
+        - ``"composite_score"``: điểm trên metric chung của nhóm so sánh
+        - ``"composite_score_all_available"``: điểm trên metric có của từng dòng
+        - ``"comparison_score_coverage_pct"``: % trọng số metric chung
         - ``"rank"``: int (1 = tốt nhất) trong cùng comparison group
         - ``"comparison_group"``: str mô tả nhóm so sánh
         Sắp xếp theo comparison_group rồi rank.
@@ -541,8 +543,26 @@ def rerank(entries: Sequence[Dict[str, Any]],
         groups[_comparison_key(item)].append(item)
 
     for group_entries in groups.values():
+        # All architectures in a comparison group must use the SAME metrics.
+        # Fixed baselines have AT=N/A, while ALB-MTT can measure AT; scoring
+        # each on a different weight subset would be an unfair comparison.
+        effective_weights = weights if weights is not None else DEFAULT_WEIGHTS
+        common_weights = {
+            name: float(w) for name, w in effective_weights.items()
+            if float(w) > 0 and all(e["normalized_scores"].get(name) is not None
+                                    for e in group_entries)
+        }
+        total_w = sum(max(0.0, float(w)) for w in effective_weights.values())
+        common_coverage = round(sum(common_weights.values()) / total_w * 100, 2) if total_w > 0 else None
+        for item in group_entries:
+            item["composite_score_all_available"] = item["composite_score"]
+            item["composite_score"] = (
+                composite_score(item["normalized_scores"], weights=common_weights)
+                if common_weights else None
+            )
+            item["comparison_score_coverage_pct"] = common_coverage
         # SLA pass first, unknown SLA evidence next, and known failures last.
-        # Composite score orders entries within each SLA tier.
+        # Composite score uses only common measured metrics within SLA tiers.
         group_entries.sort(
             key=lambda x: (
                 2 if x["sla_status"] is True else 1 if x["sla_status"] is None else 0,

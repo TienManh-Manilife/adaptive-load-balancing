@@ -130,6 +130,7 @@ async def run(config: dict, events_path: Path):
                             failure_task = asyncio.create_task(restore_backend())
                         except Exception as exc:
                             await queue.put({"type": "failure_injection_error", "error": str(exc)[:200]})
+                    now = time.monotonic()
                     if now >= phase_end or len(pending) >= max_pending:
                         records["skipped"] += 1
                         await queue.put({"type": "slot", "phase_sent": phase["name"],

@@ -1,24 +1,55 @@
-
+# Three isolated backend containers are required for per-backend cgroup metrics.
+# Uniform CPU/RAM limits make CPU% and RAM% meaningful and comparable.
+# Override limits with BACKEND_CPUS / BACKEND_MEMORY_LIMIT if needed.
 services:
-  backends:
+  backend_a:
     build: .
-    command: ["python", "scripts/run_backends.py"]
+    command: ["python", "-m", "uvicorn", "backend_servers.server:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
-      BACKEND_BIND_HOST: "0.0.0.0"
-    expose:
-      - "8001"
-      - "8002"
-      - "8003"
+      SERVER_ID: "A"
+      PORT: "8001"
+    cpus: ${BACKEND_CPUS:-1.0}
+    mem_limit: ${BACKEND_MEMORY_LIMIT:-512m}
     ports:
       - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  backend_b:
+    build: .
+    command: ["python", "-m", "uvicorn", "backend_servers.server:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      SERVER_ID: "B"
+      PORT: "8002"
+    cpus: ${BACKEND_CPUS:-1.0}
+    mem_limit: ${BACKEND_MEMORY_LIMIT:-512m}
+    ports:
       - "8002:8002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  backend_c:
+    build: .
+    command: ["python", "-m", "uvicorn", "backend_servers.server:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment:
+      SERVER_ID: "C"
+      PORT: "8003"
+    cpus: ${BACKEND_CPUS:-1.0}
+    mem_limit: ${BACKEND_MEMORY_LIMIT:-512m}
+    ports:
       - "8003:8003"
     healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; [urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=2).read() for p in (8001, 8002, 8003)]"
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2).read()"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -31,20 +62,20 @@ services:
     environment:
       GATEWAY_URL: "http://gateway:8000"
       SELF_URL: "http://gateway:8000"
-      BACKEND_A_URL: "http://backends:8001"
-      BACKEND_B_URL: "http://backends:8002"
-      BACKEND_C_URL: "http://backends:8003"
+      BACKEND_A_URL: "http://backend_a:8001"
+      BACKEND_B_URL: "http://backend_b:8002"
+      BACKEND_C_URL: "http://backend_c:8003"
     ports:
       - "8000:8000"
     depends_on:
-      backends:
+      backend_a:
+        condition: service_healthy
+      backend_b:
+        condition: service_healthy
+      backend_c:
         condition: service_healthy
     healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "urllib.request.urlopen('http://127.0.0.1:8000/algorithm', timeout=2).read()"
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/algorithm', timeout=2).read()"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -58,7 +89,11 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
-      backends:
+      backend_a:
+        condition: service_healthy
+      backend_b:
+        condition: service_healthy
+      backend_c:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "nginx", "-t"]
@@ -74,7 +109,11 @@ services:
     volumes:
       - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:
-      backends:
+      backend_a:
+        condition: service_healthy
+      backend_b:
+        condition: service_healthy
+      backend_c:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
