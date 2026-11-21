@@ -158,6 +158,9 @@ METRIC_DEFINITIONS: List[Dict[str, Any]] = [
 # Tra cứu nhanh theo tên metric
 _METRIC_MAP: Dict[str, Dict[str, Any]] = {m["name"]: m for m in METRIC_DEFINITIONS}
 
+# Fixed before comparing runs, independent of how many reruns are added.
+RECOVERY_PENALTY_MS = _METRIC_MAP["recovery_time_ms"]["max_ref"]
+
 # SLA is a gate: a high aggregate score cannot compensate for repeated
 # violations. The 95% compliance floor is an initial project objective.
 MIN_SLA_COMPLIANCE_RATE_PCT = 95.0

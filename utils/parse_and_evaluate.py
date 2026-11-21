@@ -24,6 +24,11 @@ from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any
 
+if __package__:
+    from .scoring import RECOVERY_PENALTY_MS
+else:
+    from scoring import RECOVERY_PENALTY_MS
+
 ARCH_ORDER = ["RR", "R", "LC", "LRT", "WRR", "NginX", "HAProxy", "ALB-MTT"]
 LOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up", "Failure"]
 NA = "N/A"
@@ -45,6 +50,10 @@ GROUPS = {
     "03_Adaptation": [
         ("AT_ms", "AT (ms)"),
         ("RT_ms", "RT (ms)"),
+        ("AT_valid_runs", "AT_valid_runs"),
+        ("RT_valid_runs", "RT_valid_runs"),
+        ("RT_with_penalty_ms", "RT_with_penalty_ms"),
+        ("RT_imputed_runs", "RT_imputed_runs"),
     ],
     "04_Resources": [
         # Per-backend columns inserted dynamically.
@@ -234,6 +243,14 @@ def summarize_run(rows: list[dict], backends: list[str]) -> dict[str, Any]:
     # These are event measurements. No observed event => N/A, never 0.
     out["AT_ms"] = mean_defined([number(r.get("adaptation_time_ms")) for r in rows])
     out["RT_ms"] = mean_defined([number(r.get("recovery_time_ms")) for r in rows])
+    out["AT_valid_runs"] = int(out["AT_ms"] is not None)
+    out["RT_valid_runs"] = int(out["RT_ms"] is not None)
+    arch, workload = row_label(rows[0])
+    eligible = workload == "Failure" and arch != "ALB-MTT"
+    out["RT_imputed_runs"] = int(out["RT_ms"] is None) if eligible else None
+    out["RT_with_penalty_ms"] = (
+        (RECOVERY_PENALTY_MS if out["RT_ms"] is None else out["RT_ms"]) if eligible else None
+    )
 
     out["Check_planned"] = expected_identity(
         out["N_planned"], add_defined(out["N_sent"], out["N_skipped"]))
@@ -301,6 +318,8 @@ def build_summary(rows: list[dict], backends: list[str]) -> list[dict]:
                 values = [r[field] for r in runs]
                 if field.startswith("Check_"):
                     item[field] = check_status(values)
+                elif field in {"AT_valid_runs", "RT_valid_runs", "RT_imputed_runs"}:
+                    item[field] = str(sum(values)) if all(v is not None for v in values) else None
                 else:
                     item[field] = mean_defined(values)
         summary.append(item)

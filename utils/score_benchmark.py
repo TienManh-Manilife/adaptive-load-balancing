@@ -12,11 +12,12 @@ import json
 import math
 from collections import defaultdict
 from pathlib import Path
+from statistics import fmean
 
 try:
-    from .scoring import rerank
+    from .scoring import METRIC_DEFINITIONS, RECOVERY_PENALTY_MS, rerank
 except ImportError:
-    from scoring import rerank
+    from scoring import METRIC_DEFINITIONS, RECOVERY_PENALTY_MS, rerank
 
 
 def num(value):
@@ -99,6 +100,63 @@ def aggregate_windows(rows):
     }
 
 
+def scoring_inputs(entries):
+    """Impute applicable run/phase metrics for fixed baselines using measured peers only."""
+    peers = defaultdict(lambda: defaultdict(list))
+    def group_key(row):
+        return (row["scenario_family"], row["workload"], row["target_rps"],
+                row["n_backend"], row["sla_p95_limit_ms"], row["sla_error_limit_pct"])
+
+    for row in entries:
+        if row["architecture_variant"] == "ALB-MTT":
+            continue
+        for metric in METRIC_DEFINITIONS:
+            name = metric["name"]
+            if row[name] is not None:
+                peers[group_key(row), name][row["architecture_variant"]].append(row[name])
+
+    result = []
+    for row in entries:
+        adjusted = dict(row)
+        fills = {}
+        for metric in METRIC_DEFINITIONS:
+            name = metric["name"]
+            if row["architecture_variant"] == "ALB-MTT" or row[name] is not None:
+                continue
+            if name == "adaptation_time_ms":
+                continue
+            if name == "recovery_time_ms" and row["workload"] != "Failure":
+                continue
+            if name == "throughput_ratio" and not row["target_rps"]:
+                continue
+            if row["n_sent"] == 0 and name in {
+                "avg_latency_ms", "mean_window_p95_ms", "mean_window_p99_ms",
+                "error_rate_pct", "sla_compliance_rate_pct", "overall_request_imbalance_pct",
+            }:
+                continue
+            # No identified traffic -> request-share imbalance is undefined.
+            if name == "overall_request_imbalance_pct" and row["_routed"] == 0:
+                continue
+            if name == "recovery_time_ms":
+                value, rule = RECOVERY_PENALTY_MS, "unconfirmed_recovery"
+            elif (name in {"avg_latency_ms", "mean_window_p95_ms", "mean_window_p99_ms"}
+                  and (row["n_sent"] or 0) > 0 and row["n_success"] == 0):
+                value, rule = metric["max_ref"], "no_success"
+            else:
+                samples = peers[group_key(row), name]
+                if samples:
+                    value = fmean(fmean(values) for values in samples.values())
+                    rule = "architecture_balanced_mean"
+                else:
+                    value = (metric["min_ref"] + metric["max_ref"]) / 2
+                    rule = "reference_midpoint"
+            adjusted[name] = value
+            fills[name] = {"value": value, "rule": rule}
+        adjusted["score_imputations"] = fills
+        result.append(adjusted)
+    return result
+
+
 def score_csv(input_path: Path, output_path: Path):
     with input_path.open(encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
@@ -109,22 +167,37 @@ def score_csv(input_path: Path, output_path: Path):
         key = tuple(row.get(k, "") for k in
                     ("run_id", "architecture_variant", "workload", "pattern", "phase", "target_rps"))
         groups[key].append(row)
-    entries = [aggregate_windows(group) for group in groups.values()]
+    entries = []
+    for group in groups.values():
+        entry = aggregate_windows(group)
+        counts = [total(group, f"server_{b}_request_count") for b in "abc"]
+        entry["_routed"] = sum(counts) if None not in counts else None
+        entries.append(entry)
     # Phase included: ramp phases have different RPS and must not be mixed.
     for e in entries:
         e["scenario_family"] = e["scenario_family"] + ":" + e["phase"]
-    ranked = rerank(entries)
+    ranked = rerank(scoring_inputs(entries))
+    originals = {(e["run_id"], e["phase"], e["target_rps"]): e for e in entries}
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    header = list(entries[0]) + [
+    header = [name for name in entries[0] if not name.startswith("_")] + [
         "composite_score", "composite_score_all_available", "score_coverage_pct",
         "comparison_score_coverage_pct", "sla_status", "sla_eligible",
-        "comparison_group", "rank", "normalized_scores",
+        "comparison_group", "rank", "normalized_scores", "recovery_time_with_penalty_ms",
+        "recovery_time_imputed", "score_imputations",
     ]
     with output_path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
         writer.writeheader()
-        for item in ranked:
+        for item in sorted(ranked, key=lambda r: r["architecture_variant"] == "ALB-MTT"):
             line = dict(item)
+            fills = item["score_imputations"]
+            if item["workload"] == "Failure" and item["architecture_variant"] != "ALB-MTT":
+                line["recovery_time_with_penalty_ms"] = item["recovery_time_ms"]
+                line["recovery_time_imputed"] = int("recovery_time_ms" in fills)
+            original = originals[item["run_id"], item["phase"], item["target_rps"]]
+            for name in fills:
+                line[name] = original[name]
+            line["score_imputations"] = json.dumps(fills)
             line["normalized_scores"] = json.dumps(line.get("normalized_scores", {}), ensure_ascii=False)
             writer.writerow(line)
     return len(ranked)
