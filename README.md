@@ -1,105 +1,198 @@
-# NGHIÊN CỨU KIẾN TRÚC TÍCH HỢP CÂN BẰNG TẢI TỰ THÍCH NGHI CHO DỊCH VỤ WEB PHÂN TÁN
+# Adaptive Orchestrator — ALB-MTT
+
+**Chủ đề:** Nghiên cứu kiến trúc tích hợp cân bằng tải tự thích nghi cho dịch vụ Web phân tán
+
+**Repository:** [TienManh-Manilife/adaptive-orchestrator](https://github.com/TienManh-Manilife/adaptive-orchestrator).
 
 ## Thành viên
 
-```
-Nguyễn Tiến Mạnh
-Đào Văn Toàn
-Nguyễn Minh Tú
-```
+- Nguyễn Tiến Mạnh
+- Đào Văn Toàn
+- Nguyễn Minh Tú
 
-## Mục tiêu chủ đề:
+## 1. Tổng quan
 
-```
-Thiết kế một kiến trúc tự động cân bằng tải tự thích nghi. Cụ thể hóa trường hợp cho một dịch vụ web phân tán.
-```
+ALB-MTT là kiến trúc điều phối thích nghi cho ba backend cố định. Policy thu thập CPU, RAM, active requests, latency và error rate để cập nhật trọng số động. Router dự đoán chi phí theo workload, dùng tín dụng trọng số có giới hạn, học tốc độ hoàn thành và điều chỉnh concurrency theo phản hồi nghẽn. Khi backend khỏe nhưng đã đạt giới hạn đồng thời, FIFO admission giữ request tại Gateway; thời gian đợi vẫn được tính vào latency đầu cuối. Queue đầy hoặc hết hạn dẫn tới lỗi HTTP, không phải thành công giả.
 
-## Baselines:
-
-```
-1. Baseline nhóm thuật toán load balancing
-    - Round Robin (RR)
-    - Random (R)
-    - Least Connections (LC)
-    - Least Response Time (LRT)
-    - Weighted Round Robin (WRR) trọng số cố định
-2. Baseline công nghệ
-    - NginX
-    - HAProxy
-4. Phương pháp của nhóm:
-    - Adaptive Load Balancing
+```mermaid
+flowchart TD
+    C[Client / load generator] --> G[Gateway FastAPI]
+    G --> Q[Health filter + FIFO admission]
+    Q --> P[Capacity-aware predictive routing]
+    P --> A[Backend A]
+    P --> B[Backend B]
+    P --> D[Backend C]
+    A -. telemetry .-> T[Multi-metric controller]
+    B -. telemetry .-> T
+    D -. telemetry .-> T
+    T -. dynamic weights .-> P
+    P -. completion feedback .-> Q
 ```
 
-## Độ đo:
+Các baseline Python RR, Random, LC, LRT và WRR dùng đối tượng router riêng; NginX và HAProxy là đối chứng proxy độc lập.
 
-**1. Năng lực xử lý**: Target RPS, Actual RPS, Throughput (RPS)
-**2. Chất lượng dịch vụ**: Average Latency (ms), P95 Latency (ms), P99 Latency (ms), Error Rate (%), SLA Pass (%)
-**3. Cân bằng tải**: RPS (each server), Active Requests (each server), Request Imbalance (%)
-**4. Tài nguyên**: CPU Utilization (all & each server) (%), RAM Usage (all & each server) (MiB)
-**5. Độ tin cậy thí nghiệm**: Sent, Failed, Skipped, Peak Pending
-
-## Kết quả
-
-#### Năng lực xử lý
-
-#### Chất lượng dịch vụ
-
-#### Cân bằng tải
-
-#### Tài nguyên
-
-#### Độ tin cậy thí nghiệm
-
-## Cấu trúc thư mục (Chưa cập nhật)
+## 2. Cấu trúc dự án
 
 ```text
-CVDHDCNTT/
-├── README.md
-├── .gitignore
-├── .dockerignore
-├── compose.yaml
+adaptive-orchestrator/
 ├── Dockerfile
+├── compose.yaml
 ├── requirements.txt
-├── backend_servers/
-│   └── server.py                 # Dịch vụ backend
-├── haproxy/
-│   └── haproxy.conf              #
-├── nginx/
-│   └── nginx.conf                #
+├── backend_servers/server.py
 ├── gateway/
-│   ├── app.py                    # API gateway và dashboard
-│   ├── balancer.py               # Thuật toán cân bằng tải
-│   ├── policy.py                 # Chính sách heuristic RR/LCS
-│   └── static/
-│       └── index.html            # Giao diện dashboard
-├── results/                      # Folder kết quả
+│   ├── app.py
+│   ├── balancer.py
+│   ├── policy.py
+│   ├── alb_mtt/
+│   │   ├── balancer.py
+│   │   └── policy.py
+│   └── static/index.html
+├── nginx/nginx.conf
+├── haproxy/haproxy.cfg
 ├── scripts/
-│   ├── run_backends.py           # Khởi chạy các backend
-│   ├── run_gateway.py            # Khởi chạy gateway
-│   └── run_web_dashboard.py      # Khởi chạy Web dashboard
-└── utils/
-    ├── load_generator.py         # Tạo tải HTTP cho benchmark
-    ├── parse_and_evaluate.py     # Phân tích và xuất báo cáo benchmark
-    ├── run_benchmark.py          # Chạy benchmark
-    ├── scoring.py                #
-    ├── scenarios.txt             #
-    └── scenarios.txt             # Cấu hình kịch bản benchmark
+│   ├── run_backends.py
+│   ├── run_gateway.py
+│   └── run_web_dashboard.py
+├── utils/
+│   ├── load_generator.py
+│   ├── run_benchmark.py
+│   ├── scenarios.txt
+│   └── parse_and_evaluate.py
+└── results/
+    └── evaluation/
 ```
 
-## Chạy chương trình
+## 3. Cài đặt
 
-Đảm bảo đã cài thư viện từ requirements.txt
+Yêu cầu: Git, Docker Desktop với Linux containers, Docker Compose v2, Python 3.12 (khuyến nghị tương ứng Dockerfile).
 
-```
-Máy đã cài docker desktop.
-
-Bước 1: docker compose up -d --build
-    Đảm bảo đã chạy hết. Có thể kiểm tra bằng lệnh: docker compose ps.
-    Chạy đủ sẽ hiện 4 Image: cvdhdcntt-backends, cvdhdcntt-gateway, haproxy:3.2, nginx:stable
-
-Bước 2:
-    - Nếu muốn mở web dashboard:    python scripts/run_web_dashboard.py
-    - Nếu muốn chạy benchmark:      python utils/run_benchmark.py
+```powershell
+# Cần quyền đọc repository private
+git clone https://github.com/TienManh-Manilife/adaptive-orchestrator.git
+cd adaptive-orchestrator
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-###### Last update: 10/11/2026
+## 4. Khởi động và kiểm tra
+
+```powershell
+docker compose up --build -d
+docker compose ps
+(Invoke-RestMethod http://localhost:8000/policy/auto).policy_version
+```
+
+Nhãn policy phải là `alb_mtt_predictive_v6`. Nếu khác, kiểm tra branch và source rồi rebuild; không benchmark image cũ.
+
+| Dịch vụ             | Địa chỉ host          | Chức năng                              |
+| ------------------- | --------------------- | -------------------------------------- |
+| Gateway / dashboard | http://localhost:8000 | Baseline Python và ALB-MTT             |
+| Backend A           | http://localhost:8001 | Workload và metrics                    |
+| Backend B           | http://localhost:8002 | Workload và metrics                    |
+| Backend C           | http://localhost:8003 | Workload và metrics                    |
+| NginX               | http://localhost:8080 | RR reverse proxy                       |
+| HAProxy             | http://localhost:8081 | RR reverse proxy + active health check |
+
+```powershell
+8000,8001,8002,8003,8080,8081 | ForEach-Object {
+    Invoke-RestMethod "http://localhost:$_/health"
+}
+```
+
+Ba backend mặc định mỗi container 1 vCPU, 512 MiB RAM. Giữ cùng hạn mức trong mọi phương pháp. Mở dashboard ở `http://localhost:8000/`; **không bật generator của dashboard trong lúc chạy benchmark**. Khi dùng Docker không chạy thêm `scripts/run_gateway.py` trên host, vì trùng cổng.
+
+Chế độ local để phát triển (hai terminal riêng, không chạy Docker cùng lúc):
+
+```powershell
+# Terminal 1
+python scripts/run_backends.py
+# Terminal 2
+python scripts/run_gateway.py
+```
+
+Chế độ local không cung cấp đủ đối chứng NginX/HAProxy và số tài nguyên không tương đương cgroup Docker.
+
+## 5. Benchmark
+
+48 kịch bản = 8 phương pháp × 6 kịch bản. Mỗi kịch bản lặp 3 lần, seed mặc định 42, warmup 5s, cooldown 3s, payload 100, max pending 250. SLA: latency 300 ms, error limit 1% ở cấp cửa sổ.
+
+| Workload | RPS               | Công việc | Thời lượng đo           |
+| -------- | ----------------- | --------- | ----------------------- |
+| Low      | 10                | light     | 30 s                    |
+| Medium   | 30                | medium    | 30 s                    |
+| High     | 60                | heavy     | 30 s                    |
+| Burst    | 10 → 100 → 10     | medium    | 10 + 10 + 10 s          |
+| Ramp-up  | 10 → 100, bước 10 | medium    | 10 × 5 s                |
+| Failure  | 30                | light     | 30 s; backend A lỗi 8 s |
+
+Failure được kích hoạt ở giây 10 tính từ đầu toàn lịch (bao gồm warmup). Tất cả cấu hình trong `utils/scenarios.txt`.
+
+```powershell
+# Xác minh kế hoạch và smoke test riêng (không trộn vào dữ liệu chính)
+python -m utils.run_benchmark --dry-run
+python -m utils.run_benchmark --scenario alb_mtt_high --repeat 1 --output results/smoke_v6.csv
+
+# Tái lập toàn bộ ma trận, không ghi đè CSV đã công bố
+python -m utils.run_benchmark --output results/benchmark_reproduction.csv
+
+# Sinh ảnh từ kết quả mới, giữ riêng với kết quả đã công bố
+python -m utils.parse_and_evaluate results/benchmark_reproduction.csv -o results/evaluation_reproduction --batch first --strict-csv --dpi 300
+```
+
+Thời gian danh nghĩa cho 144 lượt: 99 phút 12 giây; thực tế phụ thuộc reset, drain, hệ thống và Docker. Không đổi duration nếu cần cùng ma trận. Nếu file output đã tồn tại, chọn tên mới. `--resume` chỉ dành cho đúng kế hoạch và phiên bản trước đó, không dùng để chuyển kết quả v5 thành v6.
+
+### Chỉ chạy ALB-MTT
+
+```powershell
+python -m utils.run_benchmark --scenario alb_mtt_low,alb_mtt_medium,alb_mtt_high,alb_mtt_burst,alb_mtt_ramp_up,alb_mtt_failure --repeat 3 --output results/alb_mtt_v6_reproduction.csv
+```
+
+Nếu cần so sánh chính thức, ưu tiên chạy lại cả tám phương pháp trong cùng điều kiện. Các batch khác ngày không tự động có tính tương đương môi trường.
+
+## 6. Tái sinh đúng ảnh từ CSV đã có
+
+Không cần khởi động Docker để thực hiện phân tích dữ liệu.
+
+```powershell
+python -m utils.parse_and_evaluate results/results_benchmark.csv -o results/evaluation --batch first --strict-csv --dpi 300
+```
+
+### Các ảnh đánh giá
+
+| File                                                                | Nội dung                                                                       |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| [01_Service.png](results/evaluation/01_Service.png)                 | TP, latency, P95, P99, ER, SPR                                                 |
+| [02_Load.png](results/evaluation/02_Load.png)                       | RSpB A–B–C, RSpB deviation, LI CV, ARpB                                        |
+| [04_Resources.png](results/evaluation/04_Resources.png)             | CPU, RAM và RAM peak trung bình/backend                                        |
+| [05_Experiment.png](results/evaluation/05_Experiment.png)           | Sent, Success, Failed, Completed, Unresolved, Skipped, SLA Evaluated, SLA Pass |
+| [06_Metric_Ranks.png](results/evaluation/06_Metric_Ranks.png)       | 14 metric ranks                                                                |
+| [07_High_Comparison.png](results/evaluation/07_High_Comparison.png) | Đối chứng High, từng lần lặp                                                   |
+| [08_Group_Ranks.png](results/evaluation/08_Group_Ranks.png)         | Hạng 4 nhóm và tổng thể                                                        |
+
+### Kết quả chính
+
+| Phương pháp    |   Dịch vụ | Phân phối | Tài nguyên | Thực nghiệm |   Hạng TB |
+| -------------- | --------: | --------: | ---------: | ----------: | --------: |
+| **ALB-MTT v6** | **3.931** | **4.333** |  **2.833** |   **3.972** | **3.767** |
+| NginX          |     3.500 |     3.639 |      4.750 |       4.500 |     4.097 |
+| HAProxy        |     2.917 |     3.250 |      6.167 |       4.056 |     4.097 |
+| LC             |     3.917 |     4.167 |      4.250 |       4.222 |     4.139 |
+| WRR            |     4.528 |     3.389 |      5.583 |       4.333 |     4.458 |
+| RR             |     6.167 |     3.639 |      4.750 |       5.333 |     4.972 |
+| R              |     5.417 |     6.528 |      4.000 |       4.667 |     5.153 |
+| LRT            |     5.625 |     7.056 |      3.667 |       4.917 |     5.316 |
+
+Hạng càng nhỏ càng tốt. Mỗi nhóm có trọng số 25%; trong nhóm lấy trung bình hạng các metric, mỗi workload có trọng số bằng nhau. Hạng được tính trước khi làm tròn, đồng hạng dùng hạng trung bình. Đây là xếp hạng mô tả.
+
+## 7. Tài liệu tham khảo
+
+- Little, J. D. C. (1961). A Proof for the Queuing Formula: L = λW. [DOI](https://doi.org/10.1287/opre.9.3.383).
+- Dean, J., Barroso, L. A. (2013). [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/).
+- [NginX HTTP load balancing](https://nginx.org/en/docs/http/load_balancing.html).
+- [HAProxy backends](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/configuration-basics/backends/).
+- [Docker Compose file reference](https://docs.docker.com/reference/compose-file/), [FastAPI](https://fastapi.tiangolo.com/), [HTTPX timeouts](https://www.python-httpx.org/advanced/timeouts/).
+
+---
+
+Bản cập nhật: 25/11/2026.
