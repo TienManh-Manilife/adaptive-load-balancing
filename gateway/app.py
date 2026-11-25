@@ -674,8 +674,16 @@ async def work(body: WorkRequest):
     lb_started = False
     processing_time = None
     probe = False
+    failure_kind = "congestion"
+    dispatched_at = started
     try:
-        server_id = select_backend(body.workload, router)
+        if router is alb_lb:
+            try:
+                server_id = await router.wait_select(server_remote_metrics, body.workload)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        else:
+            server_id = select_backend(body.workload, router)
         if server_id not in BACKENDS or not server_remote_metrics[server_id]["online"]:
             raise HTTPException(status_code=503, detail="No healthy backend available")
         selected_algorithm = router.algorithm
@@ -687,6 +695,7 @@ async def work(body: WorkRequest):
         else:
             router.record_start(server_id)
         lb_started = True
+        dispatched_at = time.perf_counter()
         server_active_requests[server_id] += 1
         server_totals[server_id]["requests"] += 1
 
@@ -695,6 +704,8 @@ async def work(body: WorkRequest):
             raise HTTPException(status_code=503, detail="Gateway client not started")
         response = await client.post(f"{BACKENDS[server_id]}/work", json=body.model_dump())
         if response.status_code >= 400:
+            failure_kind = ("congestion" if response.status_code in (408, 429, 504)
+                            else "application" if response.status_code < 500 else "backend")
             raise HTTPException(status_code=response.status_code, detail=response.text, headers={"X-Backend-ID": server_id})
         data = response.json()
         processing_time = data.get("processing_time_sec")
@@ -708,8 +719,11 @@ async def work(body: WorkRequest):
             "total_latency_ms": round((time.perf_counter() - started) * 1000, 2),
         }
     except httpx.RequestError as exc:
+        failure_kind = ("congestion" if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout))
+                        else "backend")
         raise HTTPException(status_code=503, detail=f"Backend unavailable: {exc}", headers={"X-Backend-ID": server_id} if server_id in BACKENDS else None) from exc
     except ValueError as exc:
+        failure_kind = "backend"
         raise HTTPException(status_code=502, detail="Invalid backend response", headers={"X-Backend-ID": server_id} if server_id in BACKENDS else None) from exc
     finally:
         elapsed = time.perf_counter() - started
@@ -735,8 +749,9 @@ async def work(body: WorkRequest):
                 server_totals[server_id]["failed"] += 1
         if lb_started:
             if router is alb_lb:
-                router.record_finish(server_id, elapsed, workload=body.workload,
-                                     processing_time_sec=processing_time, success=ok, probe=probe)
+                router.record_finish(server_id, time.perf_counter() - dispatched_at, workload=body.workload,
+                                     processing_time_sec=processing_time, success=ok, probe=probe,
+                                     failure_kind=failure_kind)
             else:
                 router.record_finish(server_id, elapsed)
             server_active_requests[server_id] = max(0, server_active_requests[server_id] - 1)

@@ -9,80 +9,26 @@ are then averaged across independent runs, giving each run equal weight.
 Python 3.9+, standard library only.
 
 Usage:
-    python parse_metrics_groups.py results_benchmark.csv
-    python parse_metrics_groups.py results_benchmark.csv -o metrics_summary
+    python -m utils.parse_and_evaluate --dpi 300
 """
 from __future__ import annotations
-
 import argparse
 import csv
-import html
 import math
 import re
 from collections import defaultdict
 from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any
-
-if __package__:
-    from .scoring import RECOVERY_PENALTY_MS
-else:
-    from scoring import RECOVERY_PENALTY_MS
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.patches import Rectangle
 
 ARCH_ORDER = ["RR", "R", "LC", "LRT", "WRR", "NginX", "HAProxy", "ALB-MTT"]
 LOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up", "Failure"]
-NA = "N/A"
-
-# CSV column headers are deliberately explicit: each metric group = one table.
-GROUPS = {
-    "01_Service": [
-        ("TP_req_s", "Throughput (req/s)"),
-        ("L_avg_ms", "L_avg (ms)"),
-        ("P95_window_avg_ms", "P95 TB cửa sổ (ms)"),
-        ("P99_window_avg_ms", "P99 TB cửa sổ (ms)"),
-        ("ER_pct", "ER (%)"),
-        ("SPR_pct", "SPR (%)"),
-    ],
-    "02_Load": [
-        # Per-backend columns inserted dynamically.
-        ("LI_CV_window_avg", "LI CV TB cửa sổ"),
-    ],
-    "03_Adaptation": [
-        ("AT_ms", "AT (ms)"),
-        ("RT_ms", "RT (ms)"),
-        ("AT_valid_runs", "AT_valid_runs"),
-        ("RT_valid_runs", "RT_valid_runs"),
-        ("RT_with_penalty_ms", "RT_with_penalty_ms"),
-        ("RT_imputed_runs", "RT_imputed_runs"),
-    ],
-    "04_Resources": [
-        # Per-backend columns inserted dynamically.
-    ],
-    "05_Experiment": [
-        ("N_backend", "N_backend"),
-        ("T_s", "T trung bình mỗi lần chạy (s)"),
-        ("N_planned", "N_planned TB/lần chạy"),
-        ("N_sent", "N_sent TB/lần chạy"),
-        ("N_success", "N_success TB/lần chạy"),
-        ("N_failed", "N_failed TB/lần chạy"),
-        ("N_completed", "N_completed TB/lần chạy"),
-        ("N_unresolved", "N_unresolved TB/lần chạy"),
-        ("N_skipped", "N_skipped TB/lần chạy"),
-        ("N_SLA_evaluated", "N_SLA_evaluated TB/lần chạy"),
-        ("N_SLA_pass", "N_SLA_pass TB/lần chạy"),
-    ],
-    "06_Consistency": [
-        ("Completion_rate_pct", "Completion Rate (%)"),
-        ("Success_rate_pct", "Success Rate (%)"),
-        ("ER_pct", "ER (%)"),
-        ("Unresolved_rate_pct", "Unresolved Rate (%)"),
-        ("Check_planned", "N_planned = N_sent + N_skipped"),
-        ("Check_sent", "N_sent = N_success + N_failed + N_unresolved"),
-        ("Check_completed", "N_completed = N_success + N_failed"),
-    ],
-}
-
-
 def number(value: Any) -> float | None:
     if value is None or str(value).strip().lower() in {"", "n/a", "na", "none", "null", "nan", "inf", "-inf"}:
         return None
@@ -240,18 +186,6 @@ def summarize_run(rows: list[dict], backends: list[str]) -> dict[str, Any]:
         peaks = [v for v in peaks if v is not None]
         out[f"RAM_{b}_max_mb"] = max(peaks) if peaks else None
 
-    # These are event measurements. No observed event => N/A, never 0.
-    out["AT_ms"] = mean_defined([number(r.get("adaptation_time_ms")) for r in rows])
-    out["RT_ms"] = mean_defined([number(r.get("recovery_time_ms")) for r in rows])
-    out["AT_valid_runs"] = int(out["AT_ms"] is not None)
-    out["RT_valid_runs"] = int(out["RT_ms"] is not None)
-    arch, workload = row_label(rows[0])
-    eligible = workload == "Failure" and arch != "ALB-MTT"
-    out["RT_imputed_runs"] = int(out["RT_ms"] is None) if eligible else None
-    out["RT_with_penalty_ms"] = (
-        (RECOVERY_PENALTY_MS if out["RT_ms"] is None else out["RT_ms"]) if eligible else None
-    )
-
     out["Check_planned"] = expected_identity(
         out["N_planned"], add_defined(out["N_sent"], out["N_skipped"]))
     out["Check_sent"] = expected_identity(
@@ -261,210 +195,303 @@ def summarize_run(rows: list[dict], backends: list[str]) -> dict[str, Any]:
     return out
 
 
-def check_status(values: list[bool | None]) -> str:
-    valid = [v for v in values if v is not None]
-    if not valid:
-        return NA
-    passed = sum(1 for x in valid if x)
-    return f"{'PASS' if passed == len(valid) and len(valid) == len(values) else 'FAIL'} ({passed}/{len(values)})"
 
-
-def compact(value: float | str | None) -> str:
-    if value is None:
-        return NA
-    if isinstance(value, str):
-        return value
-    if not math.isfinite(value):
-        return NA
-    # Keep readable precision without destroying small nonzero values.
-    return f"{value:.3f}"
-
-
-def columns_for_group(group_name: str, backends: list[str]) -> list[tuple[str, str]]:
-    if group_name == "02_Load":
-        return ([ (f"RSpB_{b}_pct", f"RSpB {b} (%)") for b in backends]
-                + GROUPS[group_name]
-                + [(f"ARpB_{b}_avg", f"ARpB {b} TB") for b in backends])
-    if group_name == "04_Resources":
-        return ([ (f"CPU_{b}_avg_pct", f"CPU {b} TB (%)") for b in backends]
-                + [(f"RAM_{b}_avg_mb", f"RAM {b} TB (MB)") for b in backends]
-                + [(f"RAM_{b}_max_mb", f"RAM {b} peak TB (MB)") for b in backends])
-    return GROUPS[group_name]
-
-
-def build_summary(rows: list[dict], backends: list[str]) -> list[dict]:
-    by_run: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
-    for row in rows:
-        arch, load = row_label(row)
-        # Avoid accidentally collapsing different repeats into the same run.
-        rid = str(row.get("run_id") or "").strip()
-        if not rid:
-            rid = f"{row.get('scenario_id', '')}::repeat={row.get('repeat_index', '1')}"
-        by_run[(arch, load, rid)].append(row)
-
-    by_group: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for (arch, load, _rid), run_rows in by_run.items():
-        by_group[(arch, load)].append(summarize_run(run_rows, backends))
-
-    summary = []
-    for (arch, load), runs in sorted(by_group.items(), key=lambda item: (
-        ARCH_ORDER.index(item[0][0]) if item[0][0] in ARCH_ORDER else 999,
-        LOAD_ORDER.index(item[0][1]) if item[0][1] in LOAD_ORDER else 999,
-        item[0][0], item[0][1]
-    )):
-        item: dict[str, Any] = {"Kiến trúc - mức tải": f"{arch}-{load}", "Số lần chạy": len(runs), "_workload": load}
-        for group_name in GROUPS:
-            for field, _title in columns_for_group(group_name, backends):
-                values = [r[field] for r in runs]
-                if field.startswith("Check_"):
-                    item[field] = check_status(values)
-                elif field in {"AT_valid_runs", "RT_valid_runs", "RT_imputed_runs"}:
-                    item[field] = str(sum(values)) if all(v is not None for v in values) else None
-                else:
-                    item[field] = mean_defined(values)
-        summary.append(item)
-    return summary
-
-
-def export_csvs(outdir: Path, summary: list[dict], backends: list[str]) -> None:
-    outdir.mkdir(parents=True, exist_ok=True)
-    for group_name in GROUPS:
-        cols = columns_for_group(group_name, backends)
-        path = outdir / f"{group_name}.csv"
-        with path.open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["Kiến trúc - mức tải", "Số lần chạy"] + [title for _, title in cols])
-            for item in summary:
-                writer.writerow([item["Kiến trúc - mức tải"], item["Số lần chạy"]]
-                                + [compact(item[field]) for field, _ in cols])
-        print(f"  {path}")
-
-
-def export_html(outdir: Path, summary: list[dict], backends: list[str], input_name: str) -> None:
-    group_labels = {
-        "01_Service": "1. HIỆU NĂNG VÀ ĐỘ TIN CẬY CỦA DỊCH VỤ",
-        "02_Load": "2. PHÂN PHỐI TẢI",
-        "03_Adaptation": "3. KHẢ NĂNG THÍCH NGHI",
-        "04_Resources": "4. CHI PHÍ TÀI NGUYÊN",
-        "05_Experiment": "5. ĐỘ TIN CẬY THÍ NGHIỆM",
-        "06_Consistency": "6. KIỂM TRA TÍNH NHẤT QUÁN",
-    }
-    parts = ["""<!doctype html><html lang="vi"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Benchmark Metrics Summary</title>
-<style>
-:root{color-scheme:light;font-family:Arial,system-ui,sans-serif}
-body{margin:24px;color:#172334;background:#f5f7fa}
-h1{font-size:24px;margin:0 0 10px}p{color:#465466;line-height:1.55}
-section{background:white;padding:16px;border-radius:10px;margin:24px 0;box-shadow:0 1px 5px #0001}
-h2{font-size:17px;margin:0 0 16px}
-.scroll{overflow-x:auto;max-height:720px}table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px}
-th,td{padding:9px 12px;border-bottom:1px solid #e6e9ee;text-align:right;white-space:nowrap}
-th{position:sticky;top:0;background:#e9eef7;color:#273b5d;font-weight:700;z-index:2}
-tr:nth-child(even) td{background:#fafbfc}td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:1;background:#fff;font-weight:bold}
-th:first-child{z-index:3;background:#e9eef7}
-input[type="search"]{padding:10px;border:1px solid #bec9d6;border-radius:6px;max-width:420px;width:95%;font-size:14px}
-.filters{background:#fff;padding:14px 18px;border-radius:10px;margin:18px 0;box-shadow:0 1px 5px #0001}
-.filters .load-list{display:flex;flex-wrap:wrap;gap:10px 16px;margin:10px 0}
-.filters .load-option{display:inline-flex;align-items:center;gap:6px;padding:7px 11px;border:1px solid #d6deea;border-radius:7px;cursor:pointer;user-select:none}
-.filters .load-option:has(input:checked){background:#eaf1ff;border-color:#668ed2;color:#153c7a}
-.filters .load-option input{width:auto;margin:0;accent-color:#2456a5}
-.filters button{padding:7px 12px;border-radius:6px;border:1px solid #9bb0ce;background:white;cursor:pointer;color:#2456a5}
-.filters button:hover{background:#eaf1ff}
-.row-count{font-size:12px;color:#576b84;font-weight:normal;margin-left:10px}
-tr[hidden]{display:none!important}
-small{color:#596b80}nav a{display:inline-block;margin:6px 14px 6px 0;color:#2456a5}
-</style></head><body>"""]
-    parts += ["<h1>Bảng tổng hợp metrics benchmark</h1>",
-              f"<p>Nguồn dữ liệu: <strong>{html.escape(input_name)}</strong> (chỉ 1 CSV). "
-              "Mỗi hàng = kiến trúc × mức tải. Mỗi giá trị = trung bình các lần chạy độc lập.</p>",
-              "<p><strong>Lưu ý:</strong> P95/P99 trong file nguồn được đo theo cửa sổ; "
-              "bảng trình bày trung bình P95/P99 cửa sổ, không phải phân vị chính xác của toàn bộ request. "
-              "AT/RT không có sự kiện đo được sẽ là N/A.</p>",
-              '<div class="filters"><label for="search"><strong>Tìm kiến trúc / mức tải:</strong></label> '
-              '<input id="search" type="search" placeholder="VD: ALB-MTT-High" oninput="applyFilters()">',
-              '<p><strong>Lọc mức tải (chọn nhiều):</strong> Không chọn mức tải nào = hiển thị tất cả.</p>',
-              '<div class="load-list" id="loadFilters">'
-              + "".join(
-                  f'<label class="load-option"><input type="checkbox" class="load-filter" '
-                  f'value="{html.escape(load, quote=True)}" onchange="applyFilters()">'
-                  f'{html.escape(load)}</label>'
-                  for load in (list(LOAD_ORDER) + sorted({r["_workload"] for r in summary} - set(LOAD_ORDER)))
-                  if any(r["_workload"] == load for r in summary)
-              )
-              + '</div><button type="button" onclick="clearLoadFilters()">Bỏ lọc mức tải</button></div>',
-              "<nav>" + "".join(f'<a href="#{g}">{html.escape(label)}</a>'
-                                      for g, label in group_labels.items()) + "</nav>"]
-    for group_name, title in group_labels.items():
-        cols = columns_for_group(group_name, backends)
-        parts.append(f'<section class="metrics-group" id="{group_name}"><h2>{html.escape(title)}'
-                     f'<span class="row-count"></span></h2><div class="scroll"><table>')
-        headers = ["Kiến trúc - mức tải", "Số lần chạy"] + [title for _, title in cols]
-        parts.append("<thead><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in headers) + "</tr></thead><tbody>")
-        for item in summary:
-            cells = [item["Kiến trúc - mức tải"], str(item["Số lần chạy"])]
-            cells += [compact(item[field]) for field, _ in cols]
-            parts.append(
-                f'<tr data-workload="{html.escape(item["_workload"], quote=True)}">'
-                + "".join(f"<td>{html.escape(value)}</td>" for value in cells)
-                + "</tr>"
-            )
-        parts.append("</tbody></table></div></section>")
-    parts.append("""<script>
-function applyFilters() {
-  const search = document.getElementById('search').value.toLocaleLowerCase().trim();
-  const selectedLoads = new Set(
-    [...document.querySelectorAll('.load-filter:checked')].map(input => input.value)
-  );
-  for (const section of document.querySelectorAll('.metrics-group')) {
-    let visible = 0;
-    const rows = section.querySelectorAll('tbody tr');
-    for (const row of rows) {
-      const matchLoad = selectedLoads.size === 0 || selectedLoads.has(row.dataset.workload);
-      const matchSearch = row.cells[0].textContent.toLocaleLowerCase().includes(search);
-      row.hidden = !(matchLoad && matchSearch);
-      if (!row.hidden) visible++;
-    }
-    section.querySelector('.row-count').textContent = `(${visible}/${rows.length} dòng)`;
-  }
-}
-function clearLoadFilters() {
-  for (const checkbox of document.querySelectorAll('.load-filter')) checkbox.checked = false;
-  applyFilters();
-}
-document.addEventListener('DOMContentLoaded', applyFilters);
-</script></body></html>""")
-    path = outdir / "metrics_summary.html"
-    path.write_text("\n".join(parts), encoding="utf-8")
-    print(f"  {path}")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Parse ONE benchmark CSV into 6 average-metrics tables")
-    parser.add_argument("input", type=Path, nargs="?", default=Path("results/results_benchmark.csv"),
-                        help="Đường dẫn đến DUY NHẤT 1 file results_benchmark.csv")
-    parser.add_argument("-o", "--output", type=Path, default=Path("results/evaluation"),
-                        help="Thư mục lưu 6 bảng CSV và 1 báo cáo HTML")
-    args = parser.parse_args()
-
-    with args.input.open("r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-        fieldnames = reader.fieldnames or []
-        required = {"architecture_variant", "workload", "scenario_id", "window_sec", "n_sent", "n_success"}
-        missing = sorted(required - set(fieldnames))
-        if missing:
-            raise ValueError(f"CSV thiếu các cột bắt buộc: {', '.join(missing)}")
-        backends = backend_list(fieldnames)
-        rows = list(reader)
+# Only repair the specific unquoted missing-newline signature after notes.
+# Validate the recovered ID against the next record's run_id. Other damage fails.
+def read_rows(path, strict=False):
+    rows, repaired = [], []
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f, strict=True)
+        fields = next(reader, [])
+        required = {"benchmark_id", "run_id", "repeat_index", "sample_index", "timestamp_utc",
+                    "architecture_variant", "scenario_id", "workload", "window_sec",
+                    "n_sent", "n_success", "n_failed", "n_planned", "n_skipped",
+                    "n_completed", "n_unresolved", "n_sla_evaluated", "n_sla_pass",
+                    "avg_latency_ms", "p95_latency_ms", "p99_latency_ms",
+                    "n_backend"}
+        missing = required - set(fields)
+        if missing or len(set(fields)) != len(fields):
+            raise ValueError(f"Invalid CSV header; missing={sorted(missing)} or duplicate fields")
+        n = len(fields)
+        for values in reader:
+            if not values:
+                continue
+            if len(values) == n:
+                rows.append(dict(zip(fields, values)))
+                continue
+            if not strict and fields[0] == "benchmark_id" and fields[-1] == "notes" and len(values) == 2*n-1:
+                match = re.search(r"(bench_\d{8}T\d{6}_[0-9a-fA-F]+)$", values[n-1])
+                if match:
+                    left = values[:n-1] + [values[n-1][:match.start()]]
+                    right = [match.group(1)] + values[n:]
+                    d1, d2 = dict(zip(fields, left)), dict(zip(fields, right))
+                    if all(d["run_id"].startswith(d["benchmark_id"]+"_") for d in (d1,d2)):
+                        rows.extend([d1,d2]); repaired.append(reader.line_num); continue
+            raise ValueError(f"CSV line {reader.line_num}: {len(values)} fields, expected {n}. Input unchanged.")
     if not rows:
-        raise ValueError("CSV không chứa dòng dữ liệu")
-
-    summary = build_summary(rows, backends)
-    print(f"Đã đọc {len(rows)} cửa sổ đo; tổng hợp thành {len(summary)} hàng kiến trúc-mức tải.")
-    print(f"Đang xuất 6 bảng tại {args.output}:")
-    export_csvs(args.output, summary, backends)
-    export_html(args.output, summary, backends, args.input.name)
-    print("Hoàn tất. Mở metrics_summary.html để xem cả 6 bảng.")
+        raise ValueError("Empty benchmark CSV")
+    if repaired:
+        print(f"WARNING: recovered joined records in memory at CSV lines {repaired}; input unchanged")
+    return rows, backend_list(fields), repaired
 
 
-if __name__ == "__main__":
-    main()
+def aggregate(rows, backends, batch_mode, expected_repeats):
+    by_run = defaultdict(list)
+    for r in rows:
+        if not r["run_id"] or not r["benchmark_id"] or not all(row_label(r)):
+            raise ValueError("Missing benchmark/run identity")
+        by_run[(r["benchmark_id"], r["run_id"])].append(r)
+    batches = defaultdict(lambda: defaultdict(list))
+    for (bid, rid), rr in by_run.items():
+        labels = {row_label(r) for r in rr}
+        repeats = {r["repeat_index"] for r in rr}
+        scenarios = {r["scenario_id"] for r in rr}
+        if len(labels)!=1 or len(repeats)!=1 or len(scenarios)!=1:
+            raise ValueError(f"Inconsistent identity in run {rid}")
+        indices = [number(r["sample_index"]) for r in rr]
+        if sorted(x for x in indices if x is not None) != list(range(1,len(rr)+1)):
+            raise ValueError(f"Missing or duplicate sample_index in {rid}")
+        for r in rr:
+            if number(r["window_sec"]) is None or float(r["window_sec"]) <= 0:
+                raise ValueError(f"Invalid duration in {rid}")
+            counts = [number(r[k]) for k in ("n_planned","n_sent","n_skipped","n_success","n_failed","n_unresolved","n_completed","n_sla_evaluated","n_sla_pass")]
+            if any(x is None or x < 0 or x != int(x) for x in counts):
+                raise ValueError(f"Missing/invalid request counts in {rid}")
+            p,s,sk,ok,fail,u,c,e,sp = counts
+            if p != s+sk or s != ok+fail+u or c != ok+fail or sp>e or e>s:
+                raise ValueError(f"Request identity violation in {rid}, sample {r['sample_index']}")
+        batches[next(iter(labels))][bid].append(rr)
+    selected, excluded = {}, []
+    for label, choices in batches.items():
+        order = sorted(choices, key=lambda b: min(r["timestamp_utc"] for rr in choices[b] for r in rr))
+        if batch_mode == "all":
+            selected[label] = [rr for b in order for rr in choices[b]]
+        else:
+            chosen = order[0 if batch_mode=="first" else -1]
+            selected[label] = choices[chosen]
+            for b in order:
+                if b != chosen:
+                    excluded.append((label,b,len(choices[b])))
+        for b in order:
+            ids = [rr[0]["repeat_index"] for rr in choices[b]]
+            if len(ids)!=len(set(ids)):
+                raise ValueError(f"Duplicate repeat_index for {label} in {b}")
+        if len(selected[label]) != expected_repeats:
+            print(f"WARNING: {label}: {len(selected[label])} runs (expected {expected_repeats})")
+    for label,b,n in excluded:
+        print(f"Excluded extra batch: {label} {b}, {n} runs")
+    methods = [a for a in ARCH_ORDER if any(k[0]==a for k in selected)] + sorted({k[0] for k in selected}-set(ARCH_ORDER))
+    loads = [a for a in LOAD_ORDER if any(k[1]==a for k in selected)] + sorted({k[1] for k in selected}-set(LOAD_ORDER))
+    versions = sorted({r.get("controller_policy", "").strip() for rr in selected.values() for run in rr for r in run if row_label(r)[0]=="ALB-MTT" and r.get("controller_policy", "").strip().lower() not in {"", "n/a", "none"}})
+    if len(versions)>1:
+        raise ValueError(f"Mixed ALB-MTT versions in selected data: {versions}. Separate versions before comparison.")
+    out, run_stats = {}, {}
+    for key,runs in selected.items():
+        stats = [summarize_run(rr,backends) for rr in runs]
+        run_stats[key] = stats
+        item = {"runs":len(stats)}
+        for f in stats[0]:
+            values = [s[f] for s in stats]
+            if f.startswith("Check_"):
+                item[f] = sum(v is True for v in values)
+            else:
+                item[f] = mean_defined(values)
+        shares = [item[f"RSpB_{b}_pct"] for b in backends]
+        item["RSpB_dev"] = mean_defined([abs(s-100/len(backends)) for s in shares]) if all(s is not None for s in shares) else None
+        for prefix, suffix, name in [("ARpB_","_avg","ARpB"),("CPU_","_avg_pct","CPU"),("RAM_","_avg_mb","RAM"),("RAM_","_max_mb","RAM_peak")]:
+            v = [item[prefix+b+suffix] for b in backends]
+            item[name] = mean_defined(v) if all(x is not None for x in v) else None
+        out[key] = item
+    selected_rows = sum(len(rr) for runs in selected.values() for rr in runs)
+    batch_ids = sorted({rr[0]["benchmark_id"] for runs in selected.values() for rr in runs})
+    print(f"Selected {selected_rows}/{len(rows)} windows, {sum(len(r) for r in selected.values())}/{len(by_run)} runs, {len(batch_ids)} batches")
+    return out,run_stats,methods,loads,versions,excluded,batch_ids,selected_rows
+
+
+NAVY="#172b43"; MUTED="#526478"; TEAL="#137c80"; GREY="#edf1f5"
+CMAP=LinearSegmentedColormap.from_list("rank",["#d3eee8","#ffffff","#f3d6c8"])
+plt.rcParams.update({"font.family":"DejaVu Sans", "font.size":10, "axes.titlesize":12,
+                     "axes.titleweight":"bold", "figure.facecolor":"white", "savefig.facecolor":"white"})
+
+
+def ranks(values, direction):
+    # Average ranks for ties, with tolerance for floating-point noise.
+    result=np.full(len(values),np.nan); valid=[i for i,x in enumerate(values) if np.isfinite(x)]
+    valid.sort(key=lambda i: direction*values[i]); j=0
+    while j<len(valid):
+        k=j+1
+        while k<len(valid) and math.isclose(values[valid[j]],values[valid[k]],rel_tol=1e-9,abs_tol=1e-9): k+=1
+        result[valid[j:k]]=(j+1+k)/2; j=k
+    return result
+
+
+def fmt(v, decimals=2):
+    if v is None or not np.isfinite(v): return "—"
+    if abs(v)<1e-12: v=0.0  # suppress floating-point noise in display only
+    if v != 0 and abs(v)<10**(-decimals): return f"{v:.2g}"
+    return f"{v:,.{decimals}f}"
+
+
+def matrix(summary,methods,loads,key):
+    return np.array([[np.nan if summary.get((a,l),{}).get(key) is None else summary[a,l][key] for l in loads] for a in methods],dtype=float)
+
+
+def draw_matrix(ax,data,methods,loads,title,direction=0,decimals=2,labels=None):
+    m,n=data.shape
+    for j in range(n):
+        rr=ranks(data[:,j],direction) if direction else np.full(m,np.nan)
+        valid=np.isfinite(data[:,j]).sum()
+        for i in range(m):
+            v=data[i,j]
+            color=GREY if not np.isfinite(v) else (CMAP((rr[i]-1)/max(1,valid-1)) if direction and valid>1 else "#f5f8fb")
+            ax.add_patch(Rectangle((j-.5,i-.5),1,1,facecolor=color,edgecolor="white",linewidth=1.2))
+            text=labels[i][j] if labels is not None else fmt(v,decimals)
+            ax.text(j,i,text,ha="center",va="center",fontsize=8.4,color=NAVY if np.isfinite(v) else MUTED,fontweight="bold" if methods[i]=="ALB-MTT" else "normal")
+    ax.set(xlim=(-.5,n-.5),ylim=(m-.5,-.5),xticks=range(n),yticks=range(m))
+    ax.set_xticklabels(loads,fontsize=9,rotation=0 if n<=6 else 30,ha="center" if n<=6 else "right")
+    ax.set_yticklabels(methods,fontsize=9)
+    for t in ax.get_yticklabels():
+        if t.get_text()=="ALB-MTT": t.set_color(TEAL);t.set_fontweight("bold")
+    ax.tick_params(length=0,pad=5); ax.xaxis.tick_top()
+    ax.set_title(title,loc="left",pad=12,color=NAVY,fontsize=11)
+    for sp in ax.spines.values(): sp.set_visible(False)
+
+
+def save(fig,path,dpi):
+    fig.savefig(path,dpi=dpi,bbox_inches="tight",pad_inches=.18)
+    plt.close(fig); print(f"  {path}")
+
+
+def group_plot(out,name,title,subtitle,specs,summary,methods,loads,dpi,cols=2):
+    nrows=math.ceil(len(specs)/cols)
+    fig,axes=plt.subplots(nrows,cols,figsize=(8.0*cols,3.65*nrows+1.85),squeeze=False)
+    fig.subplots_adjust(left=.085,right=.98,top=1-1.95/(3.65*nrows+1.85),bottom=.55/(3.65*nrows+1.85),wspace=.32,hspace=.55)
+    fig.text(.045,.98,title,fontsize=21,fontweight="bold",color=NAVY,va="top")
+    fig.text(.045,.98-.55/(3.65*nrows+1.85),subtitle,fontsize=10,color=MUTED,va="top")
+    for ax,spec in zip(axes.flat,specs):
+        key,label,direction,decimals=spec
+        data=matrix(summary,methods,loads,key)
+        draw_matrix(ax,data,methods,loads,label,direction,decimals)
+    for ax in list(axes.flat)[len(specs):]: ax.axis("off")
+    fig.text(.045,.018,"Xanh nhạt: thứ hạng tốt hơn trong cùng workload; cam nhạt: thấp hơn. Xám: N/A. Ô trung tính: không xếp hạng.",fontsize=9,color=MUTED)
+    save(fig,out/name,dpi)
+
+
+def load_plot(out,summary,methods,loads,backends,subtitle,dpi):
+    specs=[("RSpB_dev","RSpB — Độ lệch TB so với chia đều (điểm %) ↓",1,3),
+           ("LI_CV_window_avg","LI CV — TB cửa sổ ↓",1,3)]
+    specs += [(f"ARpB_{b}_avg",f"ARpB {b} — Active requests TB",0,2) for b in backends]
+    nrows=1+math.ceil(len(specs)/2)
+    fig=plt.figure(figsize=(16,3.65*nrows+1.85))
+    gs=fig.add_gridspec(nrows,2,left=.085,right=.98,top=.88,bottom=.055,wspace=.32,hspace=.65)
+    fig.text(.045,.98,"02 / Phân phối tải",fontsize=21,fontweight="bold",color=NAVY,va="top")
+    fig.text(.045,.945,subtitle,fontsize=10,color=MUTED,va="top")
+    labels=[]
+    valid=np.full((len(methods),len(loads)),np.nan)
+    for i,a in enumerate(methods):
+        cells=[]
+        for j,l in enumerate(loads):
+            item=summary.get((a,l),{})
+            shares=[item.get(f"RSpB_{b}_pct") for b in backends]
+            if all(v is not None and np.isfinite(v) for v in shares): valid[i,j]=1
+            cells.append("-".join("—" if v is None or not np.isfinite(v) else f"{v:.2f}".replace(".",",") for v in shares))
+        labels.append(cells)
+    draw_matrix(fig.add_subplot(gs[0,:]),valid,methods,loads,"RSpB — Tỷ lệ request (%) theo thứ tự " + "–".join(backends),0,2,labels)
+    for i,(key,label,direction,decimals) in enumerate(specs):
+        draw_matrix(fig.add_subplot(gs[1+i//2,i%2]),matrix(summary,methods,loads,key),methods,loads,label,direction,decimals)
+    fig.text(.045,.018,"RSpB: thứ tự backend, không xếp hạng từng tỷ lệ. Xanh: hạng tốt hơn; cam: hạng thấp hơn; xám: N/A.",fontsize=9,color=MUTED)
+    save(fig,out/"02_Load.png",dpi)
+
+
+def rank_plot(out,summary,methods,loads,dpi):
+    metrics=[("TP_req_s","TP",-1), ("L_avg_ms","L_avg",1),("P95_window_avg_ms","P95",1),("P99_window_avg_ms","P99",1),("ER_pct","ER",1),("SPR_pct","SPR",-1),
+             ("RSpB_dev","RSpB dev.",1),("LI_CV_window_avg","LI CV",1),("ARpB","ARpB",1),("CPU","CPU",1),("RAM","RAM",1),("N_sent","Sent",-1),("N_failed","Failed",1),("N_skipped","Skipped",1)]
+    arr=np.full((len(methods),len(metrics)),np.nan); coverage=[]
+    for j,(key,label,direction) in enumerate(metrics):
+        data=matrix(summary,methods,loads,key)
+        valid=[]
+        for k,l in enumerate(loads):
+            if not np.isfinite(data[:,k]).all(): continue
+            valid.append(ranks(data[:,k],direction))
+        if valid: arr[:,j]=np.mean(valid,axis=0)
+        coverage.append(len(valid))
+    fig,ax=plt.subplots(figsize=(17,5.7)); fig.subplots_adjust(left=.085,right=.985,top=.72,bottom=.18)
+    fig.text(.045,.96,f"06 / Thứ hạng {len(metrics)} metrics",fontsize=22,fontweight="bold",color=NAVY,va="top")
+    fig.text(.045,.89,"Hạng 1 tốt nhất • Trung bình thứ hạng theo workload • Đồng hạng dùng hạng trung bình",fontsize=11,color=MUTED)
+    labels=[f"{label}\n[{n}/{len(loads)}]" for (key,label,_),n in zip(metrics,coverage)]
+    draw_matrix(ax,arr,methods,labels,"Số workload so sánh được trong ngoặc vuông",1,2)
+    fig.text(.045,.09,"RAM peak được trình bày ở bảng tài nguyên, không thêm vào bộ metric xếp hạng cũ.",fontsize=10,color=MUTED)
+    fig.text(.045,.045,"RSpB dev.: lệch tuyệt đối TB so với 100/n backend. CPU/ARpB thấp không tự động đồng nghĩa hiệu suất cao. Không gộp thành hạng tổng tuyệt đối.",fontsize=10,color=MUTED)
+    save(fig,out/"06_Metric_Ranks.png",dpi)
+    # Equal weighting by comparable group, never by a missing event or invented penalty.
+    group_names=["Dịch vụ", "Phân phối tải", "Tài nguyên", "Thực nghiệm"]
+    sections=[range(0,6),range(6,9),range(9,11),range(11,14)]
+    g=np.full((len(methods),len(group_names)),np.nan); used=[]
+    for j,section in enumerate(sections):
+        cols=[k for k in section if np.isfinite(arr[:,k]).all() and coverage[k]==len(loads)]
+        if cols: g[:,j]=arr[:,cols].mean(axis=1); used.append(j)
+    overall=g[:,used].mean(axis=1) if used else np.full(len(methods),np.nan)
+    # An incomplete group is shown, not silently replaced by an artificial score.
+    order=sorted(range(len(methods)),key=lambda i: overall[i] if np.isfinite(overall[i]) else math.inf)
+    fig,ax=plt.subplots(figsize=(13,6.5)); fig.subplots_adjust(left=.14,right=.97,top=.72,bottom=.19)
+    fig.text(.05,.96,"08 / Tổng hợp thứ hạng theo nhóm",fontsize=22,fontweight="bold",color=NAVY,va="top")
+    fig.text(.05,.875,f"Trung bình hạng metric trong nhóm; các nhóm có dữ liệu so sánh được có trọng số bằng nhau ({len(used)}/4 nhóm).",fontsize=11,color=MUTED)
+    table=np.column_stack([g,overall])[order]
+    draw_matrix(ax,table,[methods[i] for i in order],group_names+["TB hạng"],"Thấp hơn tốt hơn — chỉ số mô tả, không phải Composite Score",1,2)
+    fig.text(.05,.09,"Bốn nhóm có trọng số bằng nhau (25% mỗi nhóm nếu đủ dữ liệu).",fontsize=10,color=MUTED)
+    fig.text(.05,.045,"Chỉ dùng metric đủ mọi workload áp dụng; CPU/ARpB và số đếm có thể tương quan với throughput. Không phải kiểm định thống kê.",fontsize=10,color=MUTED)
+    save(fig,out/"08_Group_Ranks.png",dpi)
+
+
+def high_plot(out,summary,run_stats,methods,dpi):
+    specs=[("TP_req_s","Goodput (req/s)"),("L_avg_ms","Latency TB (ms)"),("P95_window_avg_ms","P95 TB cửa sổ (ms)"),("ER_pct","Error Rate (%)"),("SPR_pct","SLA Pass Rate (%)"),("N_skipped","Request bỏ lịch TB/run")]
+    fig,axes=plt.subplots(2,3,figsize=(17,9)); fig.subplots_adjust(left=.075,right=.98,top=.84,bottom=.14,wspace=.34,hspace=.45)
+    fig.text(.045,.96,"07 / Đối chứng tại High",fontsize=22,fontweight="bold",color=NAVY,va="top")
+    fig.text(.045,.91,"Cột: trung bình các lượt chạy. Chấm: từng lượt chạy độc lập (không phải khoảng tin cậy).",color=MUTED,fontsize=11)
+    for ax,(key,title) in zip(axes.flat,specs):
+        y=np.array([summary.get((a,"High"),{}).get(key,np.nan) if summary.get((a,"High"),{}).get(key) is not None else np.nan for a in methods],dtype=float)
+        x=np.arange(len(methods)); ax.bar(x,y,color=[TEAL if a=="ALB-MTT" else "#9aafc1" for a in methods],width=.68)
+        for i,a in enumerate(methods):
+            values=[s[key] for s in run_stats.get((a,"High"),[]) if s[key] is not None]
+            if values: ax.scatter(np.full(len(values),i),values,facecolors="white",edgecolors=NAVY,s=25,zorder=3)
+        ax.set_title(title,loc="left",color=NAVY);ax.set_xticks(x,methods,rotation=35,ha="right",fontsize=9); ax.set_ylim(bottom=0);ax.grid(axis="y",alpha=.2);ax.set_axisbelow(True)
+        ax.spines[["top","right"]].set_visible(False)
+        for t in ax.get_xticklabels():
+            if t.get_text()=="ALB-MTT":t.set_color(TEAL);t.set_fontweight("bold")
+    fig.text(.045,.045,"P95/P99 từ CSV là trung bình phân vị cửa sổ, không phải phân vị của toàn bộ request. Latency chỉ trên request thành công.",color=MUTED,fontsize=10)
+    save(fig,out/"07_High_Comparison.png",dpi)
+
+
+def main():
+    p=argparse.ArgumentParser(description="Benchmark CSV -> comparison PNGs only")
+    p.add_argument("input",nargs="?",type=Path,default=Path("results/results_benchmark.csv"))
+    p.add_argument("-o","--output",type=Path,default=Path("results/evaluation"))
+    p.add_argument("--batch",choices=["first","latest","all"],default="first",help="Duplicate method/workload batches: earliest (default), latest, or all")
+    p.add_argument("--expected-repeats",type=int,default=3)
+    p.add_argument("--strict-csv",action="store_true",help="Reject joined lines instead of the narrow in-memory repair")
+    p.add_argument("--dpi",type=int,default=200)
+    args=p.parse_args()
+    if args.dpi<80 or args.expected_repeats<1: p.error("dpi >= 80 and expected-repeats >= 1")
+    rows,b,repaired=read_rows(args.input,args.strict_csv)
+    s,rs,methods,loads,versions,excluded,bids,n=aggregate(rows,b,args.batch,args.expected_repeats)
+    args.output.mkdir(parents=True,exist_ok=True)
+    note=f"{sum(v['runs'] for v in s.values())} runs • {n:,} cửa sổ • batch={args.batch} • {len(bids)} batch • {', '.join(versions) or 'policy không ghi nhận'}"
+    print(note)
+    if len(bids)>1: print("WARNING: multiple benchmark batches; environment equivalence is not guaranteed")
+    groups=[
+        ("01_Service.png","01 / Hiệu năng và độ tin cậy dịch vụ",[("TP_req_s","TP — Goodput (req/s) ↑",-1,2),("L_avg_ms","L_avg — Latency (ms) ↓",1,2),("P95_window_avg_ms","P95 TB cửa sổ (ms) ↓",1,2),("P99_window_avg_ms","P99 TB cửa sổ (ms) ↓",1,2),("ER_pct","ER — Error Rate (%) ↓",1,3),("SPR_pct","SPR — SLA Pass Rate (%) ↑",-1,3)],2),
+        ("04_Resources.png","04 / Chi phí tài nguyên — trung bình các backend",[("CPU","CPU TB mỗi backend (%) ↓",1,2),("RAM","RAM TB mỗi backend (MiB) ↓",1,2),("RAM_peak","RAM peak TB mỗi backend (MiB) ↓",1,2)],2),
+        ("05_Experiment.png","05 / Độ tin cậy thực nghiệm",[("N_sent","Sent TB/run ↑",-1,1),("N_success","Success TB/run ↑",-1,1),("N_failed","Failed TB/run ↓",1,1),("N_completed","Completed TB/run",0,1),("N_unresolved","Unresolved TB/run ↓",1,1),("N_skipped","Skipped TB/run ↓",1,1),("N_SLA_evaluated","SLA evaluated TB/run",0,1),("N_SLA_pass","SLA pass TB/run ↑",-1,1)],3),
+    ]
+    for name,title,specs,cols in groups: group_plot(args.output,name,title,note,specs,s,methods,loads,args.dpi,cols)
+    load_plot(args.output,s,methods,loads,b,note,args.dpi)
+    rank_plot(args.output,s,methods,loads,args.dpi)
+    if "High" in loads: high_plot(args.output,s,rs,methods,args.dpi)
+    # Remove only the obsolete generated adaptation image, after successful rendering.
+    obsolete=args.output / "03_Adaptation.png"
+    if obsolete.is_file():
+        obsolete.unlink()
+        print(f"Removed obsolete generated image: {obsolete}")
+    print("Done. PNG only; existing non-PNG files were not removed.")
+
+if __name__=="__main__": main()
