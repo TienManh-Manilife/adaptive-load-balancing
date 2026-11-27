@@ -1,0 +1,57 @@
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Mức sử dụng CPU trung bình mỗi máy chủ (\%) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-CPU}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 6,35 & 10,24 & \textcolor{red}{85,86} & 11,95 & 13,68 & 6,32 \\
+R & 5,88 & \textbf{9,63} & 83,52 & 11,62 & 13,52 & 6,57 \\
+LC & 5,22 & 10,24 & 84,37 & 11,70 & 13,76 & 6,26 \\
+LRT & 5,70 & 10,09 & \textbf{52,04} & \textbf{11,04} & \textbf{13,46} & 6,17 \\
+WRR & 5,77 & 10,14 & 79,16 & 11,49 & \textcolor{red}{13,87} & 6,29 \\
+Nginx & \textbf{5,17} & 9,80 & 79,94 & \textcolor{red}{12,03} & 13,65 & \textbf{6,10} \\
+HAProxy & 5,52 & \textcolor{red}{10,51} & 85,49 & 11,22 & 13,73 & \textcolor{red}{6,87} \\
+ALB-MTT & \textcolor{red}{6,43} & 10,01 & 71,56 & 11,28 & 13,70 & 6,67 \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Mức sử dụng RAM trung bình mỗi máy chủ (MiB) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-RAM}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 37,46 & 37,90 & 46,73 & 42,35 & 42,74 & \textcolor{red}{47,58} \\
+R & 43,37 & 43,31 & 46,97 & 43,64 & 43,64 & 47,55 \\
+LC & 43,51 & 43,63 & 46,65 & 43,74 & 43,81 & 47,40 \\
+LRT & 43,64 & 43,72 & 48,47 & 45,64 & 45,72 & 47,54 \\
+WRR & \textcolor{red}{45,85} & 45,75 & 48,88 & 45,81 & 45,84 & 47,52 \\
+Nginx & 45,72 & 45,76 & \textcolor{red}{51,04} & 45,89 & 46,00 & 47,40 \\
+HAProxy & 45,69 & \textcolor{red}{46,03} & 48,55 & \textcolor{red}{47,58} & \textcolor{red}{47,65} & 47,45 \\
+ALB-MTT & \textbf{37,16} & \textbf{37,41} & \textbf{39,67} & \textbf{38,84} & \textbf{38,76} & \textbf{38,82} \\
+\end{longtable}
+\endgroup

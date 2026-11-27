@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Read ONE benchmark CSV, output SIX average-metrics tables.
-
-Each row = architecture x workload (e.g. RR-Low, ALB-MTT-Failure).
-Each run is summarized from its 1-second windows first; the reported values
-are then averaged across independent runs, giving each run equal weight.
-
-Python 3.9+, standard library only.
-
-Usage:
-    python -m utils.parse_and_evaluate --dpi 300
+"""Aggregate benchmark CSV and export 14 LaTeX longtables in four TXT files.
+Each run has equal weight. Python 3.10+, standard library only.
 """
 from __future__ import annotations
 import argparse
@@ -20,13 +12,6 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Any
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
-from matplotlib.patches import Rectangle
-
 ARCH_ORDER = ["RR", "R", "LC", "LRT", "WRR", "NginX", "HAProxy", "ALB-MTT"]
 LOAD_ORDER = ["Low", "Medium", "High", "Burst", "Ramp-up", "Failure"]
 def number(value: Any) -> float | None:
@@ -308,190 +293,116 @@ def aggregate(rows, backends, batch_mode, expected_repeats):
     return out,run_stats,methods,loads,versions,excluded,batch_ids,selected_rows
 
 
-NAVY="#172b43"; MUTED="#526478"; TEAL="#137c80"; GREY="#edf1f5"
-CMAP=LinearSegmentedColormap.from_list("rank",["#d3eee8","#ffffff","#f3d6c8"])
-plt.rcParams.update({"font.family":"DejaVu Sans", "font.size":10, "axes.titlesize":12,
-                     "axes.titleweight":"bold", "figure.facecolor":"white", "savefig.facecolor":"white"})
+METRIC_GROUPS = {
+    "01_Service.txt": [
+        ("TP_req_s", "Thông lượng thành công (yêu cầu/giây)", -1, 2),
+        ("L_avg_ms", "Độ trễ trung bình (ms)", 1, 2),
+        ("P95_window_avg_ms", "P95 trung bình theo cửa sổ (ms)", 1, 2),
+        ("P99_window_avg_ms", "P99 trung bình theo cửa sổ (ms)", 1, 2),
+        ("ER_pct", "Tỷ lệ lỗi (\\%)", 1, 3),
+        ("SPR_pct", "Tỷ lệ yêu cầu đạt chất lượng dịch vụ (\\%)", -1, 3),
+    ],
+    "02_Load.txt": [
+        ("RSpB_dev", "Độ lệch tỷ trọng yêu cầu (điểm phần trăm)", 1, 3),
+        ("LI_CV_window_avg", "Độ mất cân bằng tải theo hệ số biến thiên", 1, 3),
+        ("ARpB", "Số yêu cầu đang xử lý trung bình mỗi máy chủ", 1, 3),
+    ],
+    "03_Resources.txt": [
+        ("CPU", "Mức sử dụng CPU trung bình mỗi máy chủ (\\%)", 1, 2),
+        ("RAM", "Mức sử dụng RAM trung bình mỗi máy chủ (MiB)", 1, 2),
+    ],
+    "04_Experiment.txt": [
+        ("N_sent", "Số yêu cầu đã phát", -1, 1),
+        ("N_failed", "Số yêu cầu thất bại", 1, 1),
+        ("N_skipped", "Số thời điểm phát yêu cầu bị bỏ qua", 1, 1),
+    ],
+}
 
 
-def ranks(values, direction):
-    # Average ranks for ties, with tolerance for floating-point noise.
-    result=np.full(len(values),np.nan); valid=[i for i,x in enumerate(values) if np.isfinite(x)]
-    valid.sort(key=lambda i: direction*values[i]); j=0
-    while j<len(valid):
-        k=j+1
-        while k<len(valid) and math.isclose(values[valid[j]],values[valid[k]],rel_tol=1e-9,abs_tol=1e-9): k+=1
-        result[valid[j:k]]=(j+1+k)/2; j=k
-    return result
+def latex_escape(value):
+    mapping = {'\\': r'\textbackslash{}', '&': r'\&', '%': r'\%', '$': r'\$',
+               '#': r'\#', '_': r'\_', '{': r'\{', '}': r'\}',
+               '~': r'\textasciitilde{}', '^': r'\textasciicircum{}'}
+    return ''.join(mapping.get(c, c) for c in str(value))
 
 
-def fmt(v, decimals=2):
-    if v is None or not np.isfinite(v): return "—"
-    if abs(v)<1e-12: v=0.0  # suppress floating-point noise in display only
-    if v != 0 and abs(v)<10**(-decimals): return f"{v:.2g}"
-    return f"{v:,.{decimals}f}"
+def format_cell(value, decimals):
+    if value is None or not math.isfinite(value):
+        return r'\textit{N/A}'
+    if abs(value) < 1e-12:
+        value = 0.0
+    return f'{value:.{decimals}f}'.replace('.', ',')
 
 
-def matrix(summary,methods,loads,key):
-    return np.array([[np.nan if summary.get((a,l),{}).get(key) is None else summary[a,l][key] for l in loads] for a in methods],dtype=float)
-
-
-def draw_matrix(ax,data,methods,loads,title,direction=0,decimals=2,labels=None):
-    m,n=data.shape
-    for j in range(n):
-        rr=ranks(data[:,j],direction) if direction else np.full(m,np.nan)
-        valid=np.isfinite(data[:,j]).sum()
-        for i in range(m):
-            v=data[i,j]
-            color=GREY if not np.isfinite(v) else (CMAP((rr[i]-1)/max(1,valid-1)) if direction and valid>1 else "#f5f8fb")
-            ax.add_patch(Rectangle((j-.5,i-.5),1,1,facecolor=color,edgecolor="white",linewidth=1.2))
-            text=labels[i][j] if labels is not None else fmt(v,decimals)
-            ax.text(j,i,text,ha="center",va="center",fontsize=8.4,color=NAVY if np.isfinite(v) else MUTED,fontweight="bold" if methods[i]=="ALB-MTT" else "normal")
-    ax.set(xlim=(-.5,n-.5),ylim=(m-.5,-.5),xticks=range(n),yticks=range(m))
-    ax.set_xticklabels(loads,fontsize=9,rotation=0 if n<=6 else 30,ha="center" if n<=6 else "right")
-    ax.set_yticklabels(methods,fontsize=9)
-    for t in ax.get_yticklabels():
-        if t.get_text()=="ALB-MTT": t.set_color(TEAL);t.set_fontweight("bold")
-    ax.tick_params(length=0,pad=5); ax.xaxis.tick_top()
-    ax.set_title(title,loc="left",pad=12,color=NAVY,fontsize=11)
-    for sp in ax.spines.values(): sp.set_visible(False)
-
-
-def save(fig,path,dpi):
-    fig.savefig(path,dpi=dpi,bbox_inches="tight",pad_inches=.18)
-    plt.close(fig); print(f"  {path}")
-
-
-def group_plot(out,name,title,subtitle,specs,summary,methods,loads,dpi,cols=2):
-    nrows=math.ceil(len(specs)/cols)
-    fig,axes=plt.subplots(nrows,cols,figsize=(8.0*cols,3.65*nrows+1.85),squeeze=False)
-    fig.subplots_adjust(left=.085,right=.98,top=1-1.95/(3.65*nrows+1.85),bottom=.55/(3.65*nrows+1.85),wspace=.32,hspace=.55)
-    fig.text(.045,.98,title,fontsize=21,fontweight="bold",color=NAVY,va="top")
-    fig.text(.045,.98-.55/(3.65*nrows+1.85),subtitle,fontsize=10,color=MUTED,va="top")
-    for ax,spec in zip(axes.flat,specs):
-        key,label,direction,decimals=spec
-        data=matrix(summary,methods,loads,key)
-        draw_matrix(ax,data,methods,loads,label,direction,decimals)
-    for ax in list(axes.flat)[len(specs):]: ax.axis("off")
-    fig.text(.045,.018,"Xanh nhạt: thứ hạng tốt hơn trong cùng workload; cam nhạt: thấp hơn. Xám: N/A. Ô trung tính: không xếp hạng.",fontsize=9,color=MUTED)
-    save(fig,out/name,dpi)
-
-
-def load_plot(out,summary,methods,loads,backends,subtitle,dpi):
-    specs=[("RSpB_dev","RSpB — Độ lệch TB so với chia đều (điểm %) ↓",1,3),
-           ("LI_CV_window_avg","LI CV — TB cửa sổ ↓",1,3)]
-    specs += [(f"ARpB_{b}_avg",f"ARpB {b} — Active requests TB",0,2) for b in backends]
-    nrows=1+math.ceil(len(specs)/2)
-    fig=plt.figure(figsize=(16,3.65*nrows+1.85))
-    gs=fig.add_gridspec(nrows,2,left=.085,right=.98,top=.88,bottom=.055,wspace=.32,hspace=.65)
-    fig.text(.045,.98,"02 / Phân phối tải",fontsize=21,fontweight="bold",color=NAVY,va="top")
-    fig.text(.045,.945,subtitle,fontsize=10,color=MUTED,va="top")
-    labels=[]
-    valid=np.full((len(methods),len(loads)),np.nan)
-    for i,a in enumerate(methods):
-        cells=[]
-        for j,l in enumerate(loads):
-            item=summary.get((a,l),{})
-            shares=[item.get(f"RSpB_{b}_pct") for b in backends]
-            if all(v is not None and np.isfinite(v) for v in shares): valid[i,j]=1
-            cells.append("-".join("—" if v is None or not np.isfinite(v) else f"{v:.2f}".replace(".",",") for v in shares))
-        labels.append(cells)
-    draw_matrix(fig.add_subplot(gs[0,:]),valid,methods,loads,"RSpB — Tỷ lệ request (%) theo thứ tự " + "–".join(backends),0,2,labels)
-    for i,(key,label,direction,decimals) in enumerate(specs):
-        draw_matrix(fig.add_subplot(gs[1+i//2,i%2]),matrix(summary,methods,loads,key),methods,loads,label,direction,decimals)
-    fig.text(.045,.018,"RSpB: thứ tự backend, không xếp hạng từng tỷ lệ. Xanh: hạng tốt hơn; cam: hạng thấp hơn; xám: N/A.",fontsize=9,color=MUTED)
-    save(fig,out/"02_Load.png",dpi)
-
-
-def rank_plot(out,summary,methods,loads,dpi):
-    metrics=[("TP_req_s","TP",-1), ("L_avg_ms","L_avg",1),("P95_window_avg_ms","P95",1),("P99_window_avg_ms","P99",1),("ER_pct","ER",1),("SPR_pct","SPR",-1),
-             ("RSpB_dev","RSpB dev.",1),("LI_CV_window_avg","LI CV",1),("ARpB","ARpB",1),("CPU","CPU",1),("RAM","RAM",1),("N_sent","Sent",-1),("N_failed","Failed",1),("N_skipped","Skipped",1)]
-    arr=np.full((len(methods),len(metrics)),np.nan); coverage=[]
-    for j,(key,label,direction) in enumerate(metrics):
-        data=matrix(summary,methods,loads,key)
-        valid=[]
-        for k,l in enumerate(loads):
-            if not np.isfinite(data[:,k]).all(): continue
-            valid.append(ranks(data[:,k],direction))
-        if valid: arr[:,j]=np.mean(valid,axis=0)
-        coverage.append(len(valid))
-    fig,ax=plt.subplots(figsize=(17,5.7)); fig.subplots_adjust(left=.085,right=.985,top=.72,bottom=.18)
-    fig.text(.045,.96,f"06 / Thứ hạng {len(metrics)} metrics",fontsize=22,fontweight="bold",color=NAVY,va="top")
-    fig.text(.045,.89,"Hạng 1 tốt nhất • Trung bình thứ hạng theo workload • Đồng hạng dùng hạng trung bình",fontsize=11,color=MUTED)
-    labels=[f"{label}\n[{n}/{len(loads)}]" for (key,label,_),n in zip(metrics,coverage)]
-    draw_matrix(ax,arr,methods,labels,"Số workload so sánh được trong ngoặc vuông",1,2)
-    fig.text(.045,.09,"RAM peak được trình bày ở bảng tài nguyên, không thêm vào bộ metric xếp hạng cũ.",fontsize=10,color=MUTED)
-    fig.text(.045,.045,"RSpB dev.: lệch tuyệt đối TB so với 100/n backend. CPU/ARpB thấp không tự động đồng nghĩa hiệu suất cao. Không gộp thành hạng tổng tuyệt đối.",fontsize=10,color=MUTED)
-    save(fig,out/"06_Metric_Ranks.png",dpi)
-    # Equal weighting by comparable group, never by a missing event or invented penalty.
-    group_names=["Dịch vụ", "Phân phối tải", "Tài nguyên", "Thực nghiệm"]
-    sections=[range(0,6),range(6,9),range(9,11),range(11,14)]
-    g=np.full((len(methods),len(group_names)),np.nan); used=[]
-    for j,section in enumerate(sections):
-        cols=[k for k in section if np.isfinite(arr[:,k]).all() and coverage[k]==len(loads)]
-        if cols: g[:,j]=arr[:,cols].mean(axis=1); used.append(j)
-    overall=g[:,used].mean(axis=1) if used else np.full(len(methods),np.nan)
-    # An incomplete group is shown, not silently replaced by an artificial score.
-    order=sorted(range(len(methods)),key=lambda i: overall[i] if np.isfinite(overall[i]) else math.inf)
-    fig,ax=plt.subplots(figsize=(13,6.5)); fig.subplots_adjust(left=.14,right=.97,top=.72,bottom=.19)
-    fig.text(.05,.96,"08 / Tổng hợp thứ hạng theo nhóm",fontsize=22,fontweight="bold",color=NAVY,va="top")
-    fig.text(.05,.875,f"Trung bình hạng metric trong nhóm; các nhóm có dữ liệu so sánh được có trọng số bằng nhau ({len(used)}/4 nhóm).",fontsize=11,color=MUTED)
-    table=np.column_stack([g,overall])[order]
-    draw_matrix(ax,table,[methods[i] for i in order],group_names+["TB hạng"],"Thấp hơn tốt hơn — chỉ số mô tả, không phải Composite Score",1,2)
-    fig.text(.05,.09,"Bốn nhóm có trọng số bằng nhau (25% mỗi nhóm nếu đủ dữ liệu).",fontsize=10,color=MUTED)
-    fig.text(.05,.045,"Chỉ dùng metric đủ mọi workload áp dụng; CPU/ARpB và số đếm có thể tương quan với throughput. Không phải kiểm định thống kê.",fontsize=10,color=MUTED)
-    save(fig,out/"08_Group_Ranks.png",dpi)
-
-
-def high_plot(out,summary,run_stats,methods,dpi):
-    specs=[("TP_req_s","Goodput (req/s)"),("L_avg_ms","Latency TB (ms)"),("P95_window_avg_ms","P95 TB cửa sổ (ms)"),("ER_pct","Error Rate (%)"),("SPR_pct","SLA Pass Rate (%)"),("N_skipped","Request bỏ lịch TB/run")]
-    fig,axes=plt.subplots(2,3,figsize=(17,9)); fig.subplots_adjust(left=.075,right=.98,top=.84,bottom=.14,wspace=.34,hspace=.45)
-    fig.text(.045,.96,"07 / Đối chứng tại High",fontsize=22,fontweight="bold",color=NAVY,va="top")
-    fig.text(.045,.91,"Cột: trung bình các lượt chạy. Chấm: từng lượt chạy độc lập (không phải khoảng tin cậy).",color=MUTED,fontsize=11)
-    for ax,(key,title) in zip(axes.flat,specs):
-        y=np.array([summary.get((a,"High"),{}).get(key,np.nan) if summary.get((a,"High"),{}).get(key) is not None else np.nan for a in methods],dtype=float)
-        x=np.arange(len(methods)); ax.bar(x,y,color=[TEAL if a=="ALB-MTT" else "#9aafc1" for a in methods],width=.68)
-        for i,a in enumerate(methods):
-            values=[s[key] for s in run_stats.get((a,"High"),[]) if s[key] is not None]
-            if values: ax.scatter(np.full(len(values),i),values,facecolors="white",edgecolors=NAVY,s=25,zorder=3)
-        ax.set_title(title,loc="left",color=NAVY);ax.set_xticks(x,methods,rotation=35,ha="right",fontsize=9); ax.set_ylim(bottom=0);ax.grid(axis="y",alpha=.2);ax.set_axisbelow(True)
-        ax.spines[["top","right"]].set_visible(False)
-        for t in ax.get_xticklabels():
-            if t.get_text()=="ALB-MTT":t.set_color(TEAL);t.set_fontweight("bold")
-    fig.text(.045,.045,"P95/P99 từ CSV là trung bình phân vị cửa sổ, không phải phân vị của toàn bộ request. Latency chỉ trên request thành công.",color=MUTED,fontsize=10)
-    save(fig,out/"07_High_Comparison.png",dpi)
+def latex_table(summary, methods, loads, key, caption, direction, decimals):
+    # Compare methods within each workload (one column in the LaTeX table).
+    # Compare the displayed precision, so visually equal cells always tie.
+    def displayed_value(value):
+        return float(format_cell(value, decimals).replace(',', '.'))
+    extremes = {}
+    for load in loads:
+        values = [summary.get((a, load), {}).get(key) for a in methods]
+        valid = [displayed_value(v) for v in values if v is not None and math.isfinite(v)]
+        if len(valid) < 2:
+            continue
+        lo, hi = min(valid), max(valid)
+        if lo == hi:
+            continue  # All displayed valid values tie: no emphasis or color.
+        extremes[load] = (lo, hi) if direction == 1 else (hi, lo)
+    label = 'tab:m-' + key.replace('_', '-')
+    header = ' & '.join([r'\textbf{Phương pháp}'] +
+                        [r'\textbf{' + latex_escape(l) + '}' for l in loads]) + r' \\'
+    lines = [r'\begingroup', r'\small', r'\setlength{\tabcolsep}{4pt}',
+             r'\renewcommand{\arraystretch}{1.12}',
+             r'\begin{longtable}{@{}l' + 'r'*len(loads) + '@{}}',
+             r'\caption{' + caption  + " (Đen tốt nhất, đỏ tệ nhất)" + r'}\label{' + label + r'}\\',
+             r'\toprule', header, r'\midrule', r'\endfirsthead',
+             r'\toprule', header, r'\midrule', r'\endhead',
+             r'\midrule', r'\endfoot', r'\bottomrule', r'\endlastfoot']
+    for method in methods:
+        cells = [latex_escape('Nginx' if method == 'NginX' else method)]
+        for load in loads:
+            value = summary.get((method, load), {}).get(key)
+            cell = format_cell(value, decimals)
+            if value is not None and math.isfinite(value) and load in extremes:
+                best, worst = extremes[load]
+                shown = displayed_value(value)
+                if shown == best:
+                    cell = r'\textbf{' + cell + '}'
+                elif shown == worst:
+                    cell = r'\textcolor{red}{' + cell + '}'
+            cells.append(cell)
+        lines.append(' & '.join(cells) + r' \\')
+    lines.extend([r'\end{longtable}', r'\endgroup'])
+    return '\n'.join(lines)
 
 
 def main():
-    p=argparse.ArgumentParser(description="Benchmark CSV -> comparison PNGs only")
-    p.add_argument("input",nargs="?",type=Path,default=Path("results/results_benchmark.csv"))
-    p.add_argument("-o","--output",type=Path,default=Path("results/evaluation"))
-    p.add_argument("--batch",choices=["first","latest","all"],default="first",help="Duplicate method/workload batches: earliest (default), latest, or all")
-    p.add_argument("--expected-repeats",type=int,default=3)
-    p.add_argument("--strict-csv",action="store_true",help="Reject joined lines instead of the narrow in-memory repair")
-    p.add_argument("--dpi",type=int,default=200)
-    args=p.parse_args()
-    if args.dpi<80 or args.expected_repeats<1: p.error("dpi >= 80 and expected-repeats >= 1")
-    rows,b,repaired=read_rows(args.input,args.strict_csv)
-    s,rs,methods,loads,versions,excluded,bids,n=aggregate(rows,b,args.batch,args.expected_repeats)
-    args.output.mkdir(parents=True,exist_ok=True)
-    note=f"{sum(v['runs'] for v in s.values())} runs • {n:,} cửa sổ • batch={args.batch} • {len(bids)} batch • {', '.join(versions) or 'policy không ghi nhận'}"
-    print(note)
-    if len(bids)>1: print("WARNING: multiple benchmark batches; environment equivalence is not guaranteed")
-    groups=[
-        ("01_Service.png","01 / Hiệu năng và độ tin cậy dịch vụ",[("TP_req_s","TP — Goodput (req/s) ↑",-1,2),("L_avg_ms","L_avg — Latency (ms) ↓",1,2),("P95_window_avg_ms","P95 TB cửa sổ (ms) ↓",1,2),("P99_window_avg_ms","P99 TB cửa sổ (ms) ↓",1,2),("ER_pct","ER — Error Rate (%) ↓",1,3),("SPR_pct","SPR — SLA Pass Rate (%) ↑",-1,3)],2),
-        ("04_Resources.png","04 / Chi phí tài nguyên — trung bình các backend",[("CPU","CPU TB mỗi backend (%) ↓",1,2),("RAM","RAM TB mỗi backend (MiB) ↓",1,2),("RAM_peak","RAM peak TB mỗi backend (MiB) ↓",1,2)],2),
-        ("05_Experiment.png","05 / Độ tin cậy thực nghiệm",[("N_sent","Sent TB/run ↑",-1,1),("N_success","Success TB/run ↑",-1,1),("N_failed","Failed TB/run ↓",1,1),("N_completed","Completed TB/run",0,1),("N_unresolved","Unresolved TB/run ↓",1,1),("N_skipped","Skipped TB/run ↓",1,1),("N_SLA_evaluated","SLA evaluated TB/run",0,1),("N_SLA_pass","SLA pass TB/run ↑",-1,1)],3),
-    ]
-    for name,title,specs,cols in groups: group_plot(args.output,name,title,note,specs,s,methods,loads,args.dpi,cols)
-    load_plot(args.output,s,methods,loads,b,note,args.dpi)
-    rank_plot(args.output,s,methods,loads,args.dpi)
-    if "High" in loads: high_plot(args.output,s,rs,methods,args.dpi)
-    # Remove only the obsolete generated adaptation image, after successful rendering.
-    obsolete=args.output / "03_Adaptation.png"
-    if obsolete.is_file():
-        obsolete.unlink()
-        print(f"Removed obsolete generated image: {obsolete}")
-    print("Done. PNG only; existing non-PNG files were not removed.")
+    p = argparse.ArgumentParser(description='Benchmark CSV -> 14 LaTeX tables in 4 TXT files')
+    p.add_argument('input', nargs='?', type=Path, default=Path('results/benchmark/results_benchmark.csv'))
+    p.add_argument('-o', '--output', type=Path, default=Path('results/evaluation'))
+    p.add_argument('--batch', choices=['first', 'latest', 'all'], default='first')
+    p.add_argument('--expected-repeats', type=int, default=3)
+    p.add_argument('--strict-csv', action='store_true')
+    args = p.parse_args()
+    if args.expected_repeats < 1:
+        p.error('expected-repeats >= 1')
+    rows, backends, _ = read_rows(args.input, args.strict_csv)
+    summary, _, methods, loads, versions, _, batches, _ = aggregate(
+        rows, backends, args.batch, args.expected_repeats)
+    if len(batches) > 1:
+        print('WARNING: multiple benchmark batches; environment equivalence is not guaranteed')
+    # Prepare all output before writing. Existing unrelated files are not deleted.
+    outputs = {name: '\n\n'.join(latex_table(summary, methods, loads, *spec)
+                               for spec in specs) + '\n'
+               for name, specs in METRIC_GROUPS.items()}
+    args.output.mkdir(parents=True, exist_ok=True)
+    for name, content in outputs.items():
+        path = args.output / name
+        path.write_text(content, encoding='utf-8')
+        print(path)
+    print('Done: 14 tables in 4 TXT files; no PNG generated.')
 
-if __name__=="__main__": main()
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,173 @@
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Thông lượng thành công (yêu cầu/giây) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-TP-req-s}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 10,00 & \textcolor{red}{29,99} & 44,19 & \textbf{40,00} & \textcolor{red}{54,83} & 29,80 \\
+R & 10,00 & \textbf{30,00} & 47,74 & \textbf{40,00} & \textbf{55,00} & 29,70 \\
+LC & 10,00 & \textbf{30,00} & 48,87 & \textbf{40,00} & 54,99 & 29,87 \\
+LRT & 10,00 & \textbf{30,00} & \textcolor{red}{34,10} & \textcolor{red}{39,99} & \textbf{55,00} & \textbf{29,98} \\
+WRR & 10,00 & \textbf{30,00} & 46,01 & \textbf{40,00} & \textbf{55,00} & 29,79 \\
+Nginx & 10,00 & \textbf{30,00} & \textbf{50,59} & \textbf{40,00} & 54,98 & \textcolor{red}{27,32} \\
+HAProxy & 10,00 & \textbf{30,00} & 49,39 & \textbf{40,00} & \textbf{55,00} & 28,40 \\
+ALB-MTT & 10,00 & \textbf{30,00} & 46,43 & \textbf{40,00} & \textbf{55,00} & \textbf{29,98} \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Độ trễ trung bình (ms) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-L-avg-ms}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & \textcolor{red}{29,45} & \textcolor{red}{113,17} & 4507,41 & 115,50 & \textcolor{red}{114,55} & \textcolor{red}{28,72} \\
+R & 29,42 & 112,84 & 4314,30 & 114,05 & 113,32 & 28,53 \\
+LC & 28,84 & 112,46 & \textbf{3961,91} & 113,53 & 112,94 & 28,31 \\
+LRT & 29,06 & 112,72 & \textcolor{red}{6803,06} & \textcolor{red}{116,05} & 114,43 & 28,21 \\
+WRR & 28,86 & 112,50 & 4489,26 & 113,46 & 112,99 & 28,37 \\
+Nginx & 26,63 & \textbf{110,83} & 4085,00 & 111,33 & 110,87 & 26,12 \\
+HAProxy & \textbf{26,61} & \textbf{110,83} & 4299,52 & \textbf{110,93} & \textbf{110,86} & \textbf{26,10} \\
+ALB-MTT & 28,83 & 112,26 & 4937,53 & 113,11 & 112,85 & 28,62 \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{P95 trung bình theo cửa sổ (ms) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-P95-window-avg-ms}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 30,56 & \textcolor{red}{115,73} & 6220,59 & 118,02 & 118,72 & \textcolor{red}{30,47} \\
+R & \textcolor{red}{30,61} & 114,62 & 6542,80 & 116,67 & 116,07 & 30,26 \\
+LC & 29,97 & 114,29 & \textbf{5202,05} & 115,79 & 115,36 & 30,02 \\
+LRT & 30,38 & 114,68 & \textcolor{red}{7872,93} & \textcolor{red}{118,73} & \textcolor{red}{119,24} & 29,98 \\
+WRR & 29,96 & 114,30 & 6299,16 & 115,79 & 115,43 & 30,16 \\
+Nginx & 27,60 & \textbf{112,69} & 6069,87 & 114,38 & 113,34 & 27,23 \\
+HAProxy & \textbf{27,54} & \textbf{112,69} & 5914,46 & \textbf{113,59} & \textbf{113,17} & \textbf{27,21} \\
+ALB-MTT & 30,05 & 114,07 & 5568,30 & 115,36 & 115,37 & 30,39 \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{P99 trung bình theo cửa sổ (ms) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-P99-window-avg-ms}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 30,56 & 116,69 & 6441,11 & 119,33 & 122,29 & 31,15 \\
+R & \textcolor{red}{30,61} & 115,58 & 6713,31 & 117,77 & 118,94 & 30,96 \\
+LC & 29,97 & 115,09 & \textbf{5409,29} & 116,70 & 117,60 & 30,73 \\
+LRT & 30,38 & \textcolor{red}{116,73} & \textcolor{red}{8146,74} & \textcolor{red}{121,03} & \textcolor{red}{124,12} & 30,61 \\
+WRR & 29,96 & 115,13 & 6667,96 & 116,73 & 117,96 & 30,98 \\
+Nginx & 27,60 & \textbf{113,15} & 6553,86 & 115,42 & \textbf{115,25} & 27,71 \\
+HAProxy & \textbf{27,54} & 113,38 & 6136,35 & \textbf{114,37} & 115,27 & \textbf{27,66} \\
+ALB-MTT & 30,05 & 115,06 & 5652,26 & 116,24 & 117,90 & \textcolor{red}{31,30} \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Tỷ lệ lỗi (\%) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-ER-pct}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 0,000 & 0,000 & 6,356 & 0,000 & 0,000 & 0,667 \\
+R & 0,000 & 0,000 & 1,521 & 0,000 & 0,000 & 0,890 \\
+LC & 0,000 & 0,000 & 6,887 & 0,000 & 0,000 & 0,444 \\
+LRT & 0,000 & 0,000 & \textcolor{red}{7,503} & 0,000 & 0,000 & \textbf{0,074} \\
+WRR & 0,000 & 0,000 & 0,105 & 0,000 & 0,000 & 0,704 \\
+Nginx & 0,000 & 0,000 & 0,761 & 0,000 & 0,000 & \textcolor{red}{8,926} \\
+HAProxy & 0,000 & 0,000 & 0,135 & 0,000 & 0,000 & 5,333 \\
+ALB-MTT & 0,000 & 0,000 & \textbf{0,000} & 0,000 & 0,000 & \textbf{0,074} \\
+\end{longtable}
+\endgroup
+
+\begingroup
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{longtable}{@{}lrrrrrr@{}}
+\caption{Tỷ lệ yêu cầu đạt chất lượng dịch vụ (\%) (Đen tốt nhất, đỏ tệ nhất)}\label{tab:m-SPR-pct}\\
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Phương pháp} & \textbf{Low} & \textbf{Medium} & \textbf{High} & \textbf{Burst} & \textbf{Ramp-up} & \textbf{Failure} \\
+\midrule
+\endhead
+\midrule
+\endfoot
+\bottomrule
+\endlastfoot
+RR & 100,000 & 100,000 & 0,188 & 100,000 & \textcolor{red}{99,976} & 99,333 \\
+R & 100,000 & 100,000 & 0,509 & 100,000 & \textbf{100,000} & 99,110 \\
+LC & 100,000 & 100,000 & 0,336 & 100,000 & \textbf{100,000} & 99,556 \\
+LRT & 100,000 & 100,000 & \textcolor{red}{0,125} & 100,000 & \textbf{100,000} & \textbf{99,926} \\
+WRR & 100,000 & 100,000 & \textbf{1,434} & 100,000 & \textbf{100,000} & 99,296 \\
+Nginx & 100,000 & 100,000 & 0,612 & 100,000 & \textbf{100,000} & \textcolor{red}{91,074} \\
+HAProxy & 100,000 & 100,000 & 0,673 & 100,000 & \textbf{100,000} & 94,667 \\
+ALB-MTT & 100,000 & 100,000 & 0,383 & 100,000 & \textbf{100,000} & \textbf{99,926} \\
+\end{longtable}
+\endgroup
