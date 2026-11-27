@@ -36,6 +36,29 @@ lb = LoadBalancer(list(BACKENDS.keys()))
 alb_lb = ALBMTTBalancer(list(BACKENDS.keys()))
 policy = ALBMTTPolicy()
 
+# External proxy modes forward to the actual Nginx/HAProxy service.
+# Local launcher uses published ports; Compose uses service DNS names.
+PROXY_URLS = {
+    "nginx": os.getenv("NGINX_URL", "http://127.0.0.1:8080").rstrip("/"),
+    "haproxy": os.getenv("HAPROXY_URL", "http://127.0.0.1:8081").rstrip("/"),
+}
+external_proxy: Optional[str] = None
+ROUTING_CHOICES = (*LoadBalancer.VALID_ALGORITHMS, "alb_mtt", *PROXY_URLS)
+
+
+def routing_snapshot() -> dict:
+    snapshot = active_router().snapshot()
+    selected = external_proxy or ("alb_mtt" if policy.enabled else lb.algorithm)
+    if external_proxy:
+        snapshot.update(current_algorithm=external_proxy,
+                        last_routing_strategy=external_proxy,
+                        active_conns=None, response_time_ema_ms=None)
+    return {**snapshot, "selection": selected,
+            "available_algorithms": list(ROUTING_CHOICES),
+            "fixed_algorithm": lb.algorithm,
+            "proxy_url": PROXY_URLS.get(external_proxy),
+            "fixed_wrr_weights": lb.get_weights()}
+
 
 def active_router():
     """Use an isolated routing state for ALB-MTT; preserve fixed baselines."""
@@ -232,7 +255,17 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
         if load_state.get("preset") and not load_state.get("running")
         else 0
     )
-    active_values = [server_active_requests[sid] for sid in BACKENDS]
+    # The selected backend is unknown until an external proxy responds.
+    # For proxy mode, use sampled backend gauges rather than Python-router counts.
+    if external_proxy:
+        active_values = [server_snapshot(sid, now)["arpb"] for sid in BACKENDS
+                         if server_remote_metrics[sid]["online"] and
+                         _extract_number(server_remote_metrics[sid].get("metrics") or {},
+                                         "arpb", "active_requests", "active") is not None]
+        if len(active_values) != len(BACKENDS):
+            active_values = []
+    else:
+        active_values = [server_active_requests[sid] for sid in BACKENDS]
     mean_active = statistics.fmean(active_values) if active_values else 0.0
     li = (statistics.pstdev(active_values) / mean_active) if mean_active > 0 else None
     snapshot = {
@@ -255,7 +288,7 @@ def metrics_snapshot(include_history: bool = True) -> Dict:
             "uptime_s": round(now - started_at, 1),
         },
         "load": dict(load_state),
-        "routing": active_router().snapshot(),
+        "routing": routing_snapshot(),
         "policy": policy.snapshot(),
         "policy_events": list(policy_events),
         "actions": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
@@ -418,37 +451,71 @@ class PolicyRequest(BaseModel):
     enabled: bool
 
 
+def enable_adaptive() -> None:
+    global external_proxy
+    external_proxy = None
+    policy.set_enabled(True)
+    alb_lb.set_algorithm(policy.current_algorithm)
+    _apply_policy_decision()
+
+
+async def switch_routing(name: str) -> dict:
+    global external_proxy
+    name = lb._normalize_algorithm(name)
+    name = {"adaptive_predictive": "alb_mtt", "rr": "round_robin",
+            "r": "random", "lc": "least_connections",
+            "lrt": "least_response_time", "wrr": "weighted_round_robin",
+            "hybrid_rr_lc": "hybrid_rr_lcs"}.get(name, name)
+    if name not in ROUTING_CHOICES:
+        raise HTTPException(status_code=400, detail={
+            "message": "Invalid algorithm", "valid": list(ROUTING_CHOICES)})
+    if name == "alb_mtt":
+        if not policy.enabled:
+            enable_adaptive()
+    elif name in PROXY_URLS:
+        # Validate reachability without changing the current routing on failure.
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                response = await client.get(PROXY_URLS[name] + "/health")
+                response.raise_for_status()
+                if response.json().get("server_id") not in BACKENDS:
+                    raise ValueError("Proxy health response must identify backend A, B or C")
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=503, detail=f"{name} unavailable at {PROXY_URLS[name]}: {exc}") from exc
+        policy.set_enabled(False)
+        policy.current_algorithm = lb.algorithm
+        external_proxy = name
+    else:
+        lb.set_algorithm(name)
+        external_proxy = None
+        policy.set_enabled(False)
+        policy.current_algorithm = lb.algorithm
+    return routing_snapshot()
+
+
 @app.post("/policy/auto")
 async def set_auto_policy(body: PolicyRequest):
-    policy.set_enabled(body.enabled)
     if body.enabled:
-        alb_lb.set_algorithm(policy.current_algorithm)
-        _apply_policy_decision()
-    return {"status": "success", **policy.snapshot(), **active_router().snapshot()}
+        enable_adaptive()
+    else:
+        policy.set_enabled(False)
+        policy.current_algorithm = lb.algorithm
+    return {"status": "success", **policy.snapshot(), **routing_snapshot()}
 
 
 @app.get("/policy/auto")
 def get_auto_policy():
-    return {**policy.snapshot(), **active_router().snapshot()}
+    return {**policy.snapshot(), **routing_snapshot()}
+
 
 @app.post("/algorithm/{name}")
-def set_algorithm(name: str):
-    if not lb.set_algorithm(name):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "message": "Invalid algorithm",
-                "valid": list(lb.VALID_ALGORITHMS),
-            },
-        )
-    policy.set_enabled(False)
-    policy.current_algorithm = lb.algorithm
-    return {"status": "success", **lb.snapshot(), "policy": policy.snapshot()}
+async def set_algorithm(name: str):
+    return {"status": "success", **await switch_routing(name), "policy": policy.snapshot()}
 
 
 @app.get("/algorithm")
 def get_algorithm():
-    return lb.snapshot()
+    return routing_snapshot()
 
 
 @app.post("/benchmark/seed/{seed}")
@@ -493,24 +560,21 @@ def get_action_state():
     return {
         "supported_actions": ["SET_ALGORITHM", "SET_WEIGHTS", "SCALE_OUT", "SCALE_IN"],
         "weights": lb.get_weights(),
-        "routing": active_router().snapshot(),
+        "routing": routing_snapshot(),
         "scale": {k: v for k, v in SIMULATED_SCALE.items() if k != "last_action_monotonic"},
         "recent_actions": list(action_events),
     }
 
 
 @app.post("/actions/execute")
-def execute_action(body: ActionRequest):
+async def execute_action(body: ActionRequest):
     now_wall = time.time()
     if body.action == "SET_ALGORITHM":
-        if not body.algorithm or not lb.set_algorithm(body.algorithm):
-            raise HTTPException(status_code=400, detail={
-                "message": "Invalid or missing algorithm",
-                "valid": list(lb.VALID_ALGORITHMS),
-            })
-        policy.set_enabled(False)
-        policy.current_algorithm = lb.algorithm
-        outcome = {"executed": True, "algorithm": lb.algorithm}
+        if not body.algorithm:
+            raise HTTPException(status_code=400, detail="algorithm is required")
+        result = await switch_routing(body.algorithm)
+        outcome = {"executed": True, "algorithm": result["current_algorithm"],
+                   "selection": result["selection"]}
     elif body.action == "SET_WEIGHTS":
         if body.weights is None:
             raise HTTPException(status_code=400, detail="weights is required")
@@ -668,8 +732,9 @@ async def work(body: WorkRequest):
     server_id = None
     ok = False
     router = active_router()
-    selected_algorithm = router.algorithm
-    selected_strategy = router.last_strategy
+    proxy_mode = external_proxy
+    selected_algorithm = proxy_mode or router.algorithm
+    selected_strategy = proxy_mode or router.last_strategy
     selected_policy_action = dict(policy.last_decision)
     lb_started = False
     processing_time = None
@@ -677,6 +742,29 @@ async def work(body: WorkRequest):
     failure_kind = "congestion"
     dispatched_at = started
     try:
+        if proxy_mode:
+            client = backend_client
+            if client is None:
+                raise HTTPException(status_code=503, detail="Gateway client not started")
+            response = await client.post(PROXY_URLS[proxy_mode] + "/work", json=body.model_dump())
+            # Only attribute a response to a backend when it provides a valid ID.
+            if response.status_code >= 400:
+                server_id = response.headers.get("X-Backend-ID")
+                if server_id in BACKENDS:
+                    server_totals[server_id]["requests"] += 1
+                else:
+                    server_id = None
+                raise HTTPException(status_code=response.status_code, detail=response.text,
+                                    headers={"X-Backend-ID": server_id} if server_id else None)
+            data = response.json()
+            if not isinstance(data, dict) or data.get("server_id") not in BACKENDS:
+                raise HTTPException(status_code=502, detail="Invalid proxy backend identity")
+            server_id = data["server_id"]
+            server_totals[server_id]["requests"] += 1
+            ok = True
+            return {**data, "routing_algorithm": selected_algorithm,
+                    "routing_strategy": selected_strategy, "policy_action": selected_policy_action,
+                    "total_latency_ms": round((time.perf_counter() - started) * 1000, 2)}
         if router is alb_lb:
             try:
                 server_id = await router.wait_select(server_remote_metrics, body.workload)
@@ -892,8 +980,10 @@ async def _reset_backend_counters():
 
 
 @app.post("/experiment/reset")
-async def reset_experiment():
+async def reset_experiment(preserve_routing: bool = False):
     global total_requests, successful_requests, failed_requests, active_requests
+    restore_adaptive = preserve_routing and policy.enabled
+    restore_weights = lb.get_weights() if preserve_routing else None
 
     await _cancel_load_task()
     # Wait for the outgoing /work handlers to settle, never erase in-flight counters.
@@ -938,6 +1028,10 @@ async def reset_experiment():
         "recovery_stable_samples": 0, "rt_events": [],
     })
     policy.reset()
+    if restore_weights is not None:
+        lb.set_weights(restore_weights)
+    if restore_adaptive:
+        enable_adaptive()
 
     load_state.update({
         "running": False,

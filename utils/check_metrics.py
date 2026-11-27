@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """Check and repair CSV-derived metrics using utils/run_benchmark.py formulas.
 
-
-python -m utils.check_metrics
-
-
-
 Coordinates are 1-based CSV records (header = row 1), not physical text lines.
+Primary constraints are checked without modifying primary observations.
 Only deterministically reconstructible fields are repaired. CPU/RAM system
 means allow the rounding uncertainty of the stored per-backend means.
+
+
+
+python -m utils.check_metrics
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import os
 import shutil
 import statistics
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 DEFAULT_CSV = Path('results/benchmark/results_benchmark.csv')
@@ -42,6 +42,146 @@ PRIMARY_REQUIRED = (
     'n_sla_pass', 'p95_latency_ms', 'sla_p95_limit_ms', 'sla_error_limit_pct',
     *(f'server_{b}_{m}' for b in BACKENDS for m in ('request_count', 'cpu_pct', 'ram_pct')),
 )
+
+
+DUPLICATE_METRICS = ('success_requests', 'failed_requests', 'n_sla_evaluated')
+PRIMARY_COUNTS = (
+    'n_planned', 'n_sent', 'n_success', 'n_failed', 'n_sla_pass', 'n_backend',
+    *(f'server_{b}_{m}' for b in BACKENDS for m in ('request_count', 'error_count')),
+)
+PRIMARY_SAMPLES = (
+    'avg_latency_ms', 'p50_latency_ms', 'p95_latency_ms', 'p99_latency_ms',
+    *(f'server_{b}_{m}' for b in BACKENDS for m in (
+        'ram_avg_mb', 'ram_max_mb', 'active_requests_avg', 'active_requests_max')),
+)
+PRIMARY_REQUIRED = tuple(dict.fromkeys((*PRIMARY_REQUIRED, *PRIMARY_COUNTS, *PRIMARY_SAMPLES)))
+
+# Each constraint names the participating columns. Optional telemetry is
+# not treated as zero; a relation with missing telemetry is not evaluated.
+PRIMARY_CONSTRAINTS = (
+    ('P01', 'n_sent <= n_planned', ('n_sent', 'n_planned'), lambda x: x[0] <= x[1]),
+    ('P02', 'n_success + n_failed <= n_sent', ('n_success', 'n_failed', 'n_sent'), lambda x: x[0]+x[1] <= x[2]),
+    ('P03', 'n_sla_pass <= n_success', ('n_sla_pass', 'n_success'), lambda x: x[0] <= x[1]),
+    ('P04', 'sum(backend request_count) <= n_sent', tuple(f'server_{b}_request_count' for b in BACKENDS)+('n_sent',), lambda x: sum(x[:-1]) <= x[-1]),
+    ('P05', 'sum(backend error_count) <= n_failed', tuple(f'server_{b}_error_count' for b in BACKENDS)+('n_failed',), lambda x: sum(x[:-1]) <= x[-1]),
+    *((f'P06-{b.upper()}', f'server_{b}_error_count <= server_{b}_request_count', (f'server_{b}_error_count', f'server_{b}_request_count'), lambda x: x[0] <= x[1]) for b in BACKENDS),
+    ('P07', 'p50_latency_ms <= p95_latency_ms <= p99_latency_ms', ('p50_latency_ms','p95_latency_ms','p99_latency_ms'), lambda x: x[0] <= x[1] <= x[2]),
+    *((f'P08-{b.upper()}', f'server_{b}_ram_avg_mb <= server_{b}_ram_max_mb', (f'server_{b}_ram_avg_mb', f'server_{b}_ram_max_mb'), lambda x: x[0] <= x[1]) for b in BACKENDS),
+    *((f'P09-{b.upper()}', f'server_{b}_active_requests_avg <= server_{b}_active_requests_max', (f'server_{b}_active_requests_avg', f'server_{b}_active_requests_max'), lambda x: x[0] <= x[1]) for b in BACKENDS),
+    ('P10', 'n_backend == 3', ('n_backend',), lambda x: x[0] == len(BACKENDS)),
+    ('P11', 'window_sec > 0', ('window_sec',), lambda x: x[0] > 0),
+)
+
+COUNT_IDENTITIES = (
+    'n_planned = n_sent + n_skipped',
+    'n_sent = n_success + n_failed + n_unresolved',
+    'n_completed = n_success + n_failed',
+    'total_requests = n_completed',
+    'success_requests = n_success',
+    'failed_requests = n_failed',
+    'n_sla_evaluated = n_sent',
+)
+
+
+
+# Source columns used by each derived metric. Show all of them when a
+# discrepancy is detected, without changing the original repair formulas.
+SECONDARY_SOURCES = {
+    'actual_rps': ('n_sent', 'window_sec'),
+    'throughput_rps': ('n_success', 'window_sec'),
+    'total_requests': ('n_success', 'n_failed', 'n_completed'),
+    'success_requests': ('n_success',),
+    'failed_requests': ('n_failed',),
+    'error_rate_pct': ('n_failed', 'n_sent'),
+    'system_cpu_avg_pct': tuple(f'server_{b}_cpu_pct' for b in BACKENDS),
+    'system_ram_avg_pct': tuple(f'server_{b}_ram_pct' for b in BACKENDS),
+    'request_imbalance_pct': tuple(f'server_{b}_request_count' for b in BACKENDS),
+    'load_imbalance_cv': tuple(f'server_{b}_request_count' for b in BACKENDS),
+    'n_completed': ('n_success', 'n_failed'),
+    'n_unresolved': ('n_sent', 'n_success', 'n_failed', 'n_completed'),
+    'n_skipped': ('n_planned', 'n_sent'),
+    'completion_rate_pct': ('n_success', 'n_failed', 'n_completed', 'n_sent'),
+    'success_rate_pct': ('n_success', 'n_sent'),
+    'unresolved_rate_pct': ('n_sent', 'n_success', 'n_failed', 'n_unresolved'),
+    'n_sla_evaluated': ('n_sent',),
+    'sla_pass_rate_pct': ('n_sla_pass', 'n_sent', 'n_sla_evaluated'),
+    'sla_pass': ('p95_latency_ms', 'sla_p95_limit_ms', 'sla_error_limit_pct',
+                 'n_sent', 'n_success', 'n_failed', 'n_unresolved', 'error_rate_pct'),
+}
+for b in BACKENDS:
+    SECONDARY_SOURCES[f'server_{b}_rps'] = (f'server_{b}_request_count', 'window_sec')
+    SECONDARY_SOURCES[f'server_{b}_request_share_pct'] = tuple(
+        f'server_{j}_request_count' for j in BACKENDS)
+assert set(SECONDARY_SOURCES) == set(SECONDARY)
+
+
+def group_identity(row):
+    method = row.get('architecture_variant') or row.get('architecture') or 'Unknown'
+    scenario = row.get('scenario_id', '')
+    workload = ('Failure' if scenario.lower().endswith(('_failure', '-failure'))
+                else row.get('workload', 'Unknown'))
+    return method, workload, scenario, row.get('run_id', ''), row.get('repeat_index', '')
+
+
+def print_problem_groups(header, rows, issues, title):
+    """issues: (record, message, participating columns, proposed changes).
+
+    Group by method/workload/scenario/run, then record; print only affected
+    records and the union of columns involved in their failed checks.
+    """
+    positions = {name: i for i, name in enumerate(header)}
+    groups = defaultdict(lambda: defaultdict(list))
+    for record, message, names, proposed in issues:
+        row = dict(zip(header, rows[record-2]))
+        groups[group_identity(row)][record].append((message, names, proposed))
+    print(f'\n{title}: {len(groups)} affected run group(s)')
+    for (method, workload, scenario, run, repeat), records in groups.items():
+        print(f'\n=== {method} | {workload} | scenario={scenario} | repeat={repeat} ===')
+        print(f'Run: {run} | affected records: {len(records)}')
+        for record, items in records.items():
+            row = dict(zip(header, rows[record-2]))
+            print(f'  Record {record} | sample={row.get("sample_index", "")} | '
+                  f'target_rps={row.get("target_rps", "")} | phase={row.get("phase", "")}')
+            names, proposed = set(), {}
+            for message, fields, corrections in items:
+                print(f'    {message}')
+                names.update(fields)
+                proposed.update(corrections)
+            for name in sorted(names, key=positions.get):
+                old = row[name] or '<empty>'
+                value = f'{old} -> {proposed[name]}' if name in proposed else old
+                role = (' [derived]' if name in SECONDARY else ' [source]')
+                print(f'    ({record}, {positions[name]+1}) {name}: {value}{role}')
+
+
+def audit_primary(header, rows):
+    positions = {name: i+1 for i,name in enumerate(header)}
+    problems, checked, skipped = [], Counter(), Counter()
+    numeric_fields = tuple(dict.fromkeys((*PRIMARY_COUNTS, *PRIMARY_SAMPLES, *PRIMARY_REQUIRED)))
+    required_numeric = set(PRIMARY_COUNTS) | {'window_sec', 'sla_p95_limit_ms', 'sla_error_limit_pct'}
+    for r, cells in enumerate(rows, 2):
+        row = dict(zip(header, cells))
+        values = {}
+        for name in numeric_fields:
+            try:
+                values[name] = (count(row, name) if name in PRIMARY_COUNTS else
+                                numeric(row[name], name, optional=name not in required_numeric))
+            except ValueError as exc:
+                related = {name}
+                for _, _, fields, _ in PRIMARY_CONSTRAINTS:
+                    if name in fields:
+                        related.update(fields)
+                problems.append((r, f'INVALID: {exc}', tuple(related), {}))
+                values[name] = None
+        for key, formula, names, check in PRIMARY_CONSTRAINTS:
+            x = [values[name] for name in names]
+            if any(v is None for v in x):
+                skipped[key] += 1
+                continue
+            checked[key] += 1
+            if not check(x):
+                problems.append((r, f'{key} FAIL: {formula}', names, {}))
+    return problems, checked, skipped
 
 
 def missing(value: str) -> bool:
@@ -222,13 +362,33 @@ def main() -> None:
     args = parser.parse_args()
     try:
         header, rows, encoding, newline = load_csv(args.csv)
-        print(f'Secondary metrics ({len(SECONDARY)}):')
+        print(f'Secondary and duplicate metrics ({len(SECONDARY)} repairable fields):')
         for name in sorted(SECONDARY, key=header.index):
-            print(f'  [{header.index(name) + 1}] {name}')
+            kind = ' [duplicate]' if name in DUPLICATE_METRICS else ''
+            print(f'  [{header.index(name) + 1}] {name}{kind}')
+        print('\nPrimary constraints (read-only):')
+        for key, formula, names, _ in PRIMARY_CONSTRAINTS:
+            cols = ', '.join(str(header.index(name)+1) for name in names)
+            print(f'  {key}: {formula} [columns: {cols}]')
+        print('\nCount identities (derived / duplicate fields may be repaired):')
+        for formula in COUNT_IDENTITIES:
+            print(f'  {formula}')
+        problems, checked, skipped = audit_primary(header, rows)
+        print('\nPrimary constraint summary:')
+        for key, formula, _, _ in PRIMARY_CONSTRAINTS:
+            print(f'  {key}: checked={checked[key]}, missing/invalid={skipped[key]}')
+        if problems:
+            print_problem_groups(header, rows, problems, 'PRIMARY INCONSISTENCY GROUPS')
+            raise ValueError(f'{len(problems)} primary constraint/validation violations. '
+                             'No cells repaired; CSV unchanged. Verify original measurements.')
+        print('PASS: no primary constraint violations. Missing optional samples were not checked.')
         changes = audit(header, rows)
         if not changes:
             print(f'PASS: {len(rows)} records, {len(rows)*len(SECONDARY)} secondary cells checked. CSV unchanged.')
             return
+        issues = [(r, f'DERIVED FAIL: {name}', (name, *SECONDARY_SOURCES[name]),
+                   {name: new}) for r, c, name, old, new in changes]
+        print_problem_groups(header, rows, issues, 'SECONDARY INCONSISTENCY GROUPS')
         print('\nDifferences (record, column):')
         for r, c, name, old, new in changes:
             print(f'({r}, {c}): {old or "<empty>"} -> {new} [{name}]')

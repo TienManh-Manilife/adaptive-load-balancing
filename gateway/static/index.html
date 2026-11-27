@@ -397,7 +397,12 @@
               <option value="round_robin">Round Robin</option>
               <option value="random">Random</option>
               <option value="least_connections">Least Connections</option>
-              <option value="least_response_time">Least Response Time</option>
+              <option value="least_response_time">Least Response Time (LRT)</option>
+              <option value="weighted_round_robin">Weighted Round Robin (WRR)</option>
+              <option value="hybrid_rr_lcs">Hybrid RR–LC</option>
+              <option value="alb_mtt">ALB-MTT (Adaptive)</option>
+              <option value="nginx">Nginx (External proxy)</option>
+              <option value="haproxy">HAProxy (External proxy)</option>
             </select>
           </label>
 
@@ -405,8 +410,20 @@
           <button class="stop" onclick="stopExperiment()">Stop</button>
           <button class="reset" onclick="resetExperiment()">Reset</button>
         </div>
+        <div id="wrrEditor" hidden>
+          <div class="controls">
+            <label>Weight A<input id="weightA" type="number" min="0" max="1000" step="1" value="1" /></label>
+            <label>Weight B<input id="weightB" type="number" min="0" max="1000" step="1" value="1" /></label>
+            <label>Weight C<input id="weightC" type="number" min="0" max="1000" step="1" value="1" /></label>
+            <button id="applyWeights" onclick="applyWrrWeights()">Apply WRR weights</button>
+          </div>
+          <div class="notice">Weight 0 excludes that backend from WRR while other eligible backends have positive weight.</div>
+        </div>
         <div class="notice">
-          Routing policy được áp dụng ngay khi chọn, không cần restart Gateway.
+          Routing policy được áp dụng cho yêu cầu mới, không cần restart Gateway.
+          Nginx và HAProxy cần dịch vụ proxy thật đang chạy (8080/8081);
+          độ trễ trên Dashboard bao gồm Gateway trung gian. Để benchmark so sánh,
+          dùng bộ benchmark hiện có kết nối trực tiếp đến từng proxy.
           Low/Medium/High/Burst là mức RPS; Backend workload Light/Medium/Heavy
           là độ nặng của từng request.
         </div>
@@ -584,6 +601,17 @@
     <script>
       let selectedPreset = "low";
       let lastMetrics = null;
+      let switchingRouting = false;
+      let routingRevision = 0;
+      let shownRouting = null;
+      const routingLabels = {
+        round_robin: "Round Robin (RR)", random: "Random (R)",
+        least_connections: "Least Connections (LC)",
+        least_response_time: "Least Response Time (LRT)",
+        weighted_round_robin: "Weighted Round Robin (WRR)",
+        hybrid_rr_lcs: "Hybrid RR–LC", alb_mtt: "ALB-MTT (Adaptive)",
+        nginx: "Nginx (External proxy)", haproxy: "HAProxy (External proxy)"
+      };
       const $ = (id) => document.getElementById(id);
       const serverIds = ["A", "B", "C"];
 
@@ -677,6 +705,7 @@
       }
 
       async function refresh() {
+        const revision = routingRevision;
         try {
           const response = await fetch("/metrics-json");
           if (!response.ok) throw new Error("metrics unavailable");
@@ -706,11 +735,11 @@
           $("loadPayload").textContent = m.load.payload_size;
           $("loadWorkload").textContent = m.load.workload || "light";
           $("generated").textContent = m.load.generated;
-          const algorithm =
-            (m.routing && m.routing.current_algorithm) || "round_robin";
-          $("loadAlgorithm").textContent = algorithm;
-          if (document.activeElement !== $("routingAlgorithm"))
-            $("routingAlgorithm").value = algorithm;
+          const algorithm = (m.routing && m.routing.selection) ||
+            (m.policy && m.policy.enabled ? "alb_mtt" : m.routing?.current_algorithm) || "round_robin";
+          if (!switchingRouting && revision === routingRevision) {
+            renderRouting(algorithm, m.routing);
+          }
 
           const running = !!m.load.running;
           $("experimentStatus").textContent = running
@@ -729,16 +758,58 @@
         }
       }
 
-      async function setRoutingAlgorithm(name) {
-        const r = await fetch("/algorithm/" + encodeURIComponent(name), {
-          method: "POST",
-        });
-        if (!r.ok) {
-          alert("Không đổi được thuật toán: " + (await r.text()));
-          await refresh();
+      function renderRouting(algorithm, routing) {
+        $("loadAlgorithm").textContent = routingLabels[algorithm] || algorithm;
+        $("routingAlgorithm").value = algorithm;
+        $("wrrEditor").hidden = algorithm !== "weighted_round_robin";
+        if (algorithm === "weighted_round_robin" && shownRouting !== algorithm) {
+          const weights = routing?.fixed_wrr_weights || routing?.wrr_weights || {};
+          serverIds.forEach(id => $("weight" + id).value = weights[id] ?? 1);
+        }
+        shownRouting = algorithm;
+      }
+
+      async function applyWrrWeights() {
+        const weights = Object.fromEntries(serverIds.map(id => {
+          const value = $("weight" + id).value;
+          return [id, value.trim() === "" ? NaN : Number(value)];
+        }));
+        if (Object.values(weights).some(w => !Number.isInteger(w) || w < 0 || w > 1000) ||
+            !Object.values(weights).some(w => w > 0)) {
+          alert("Nhập trọng số nguyên 0–1000, ít nhất một trọng số dương.");
           return;
         }
-        await refresh();
+        $("applyWeights").disabled = true;
+        try {
+          const r = await fetch("/weights", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(weights)});
+          if (!r.ok) throw new Error(await r.text());
+          const result = await r.json();
+          serverIds.forEach(id => $("weight" + id).value = result.weights[id]);
+        } catch (e) {
+          alert("Không cập nhật được trọng số: " + e.message);
+        } finally {
+          $("applyWeights").disabled = false;
+        }
+      }
+
+      async function setRoutingAlgorithm(name) {
+        if (switchingRouting) return;
+        switchingRouting = true;
+        routingRevision++;
+        $("routingAlgorithm").disabled = true;
+        try {
+          const r = await fetch("/algorithm/" + encodeURIComponent(name), {method: "POST"});
+          if (!r.ok) throw new Error(await r.text());
+          const routing = await r.json();
+          renderRouting(routing.selection, routing);
+        } catch (e) {
+          alert("Không đổi được thuật toán: " + e.message);
+        } finally {
+          switchingRouting = false;
+          routingRevision++;
+          $("routingAlgorithm").disabled = false;
+          await refresh();
+        }
       }
 
       async function startExperiment() {
@@ -776,7 +847,7 @@
         refresh();
       }
       async function resetExperiment() {
-        await fetch("/experiment/reset", { method: "POST" });
+        await fetch("/experiment/reset?preserve_routing=true", { method: "POST" });
         refresh();
       }
 

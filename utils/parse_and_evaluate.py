@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """Aggregate benchmark CSV and export 14 LaTeX longtables in four TXT files.
 Each run has equal weight. Python 3.10+, standard library only.
+
+python utils/parse_and_evaluate.py results/benchmark/results_benchmark.csv -o results/evaluation
 """
 from __future__ import annotations
 import argparse
