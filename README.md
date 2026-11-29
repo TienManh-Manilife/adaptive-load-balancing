@@ -1,6 +1,6 @@
 <div align="center">
 
-# ALB-MTT · Adaptive Orchestrator
+# ALB-MTT · Adaptive Load Balancing - Mạnh Toàn Tú
 
 **Adaptive Load Balancing for Distributed Web Services**
 
@@ -113,7 +113,7 @@ Trong đó `F` là thời gian nền ước lượng, `N` là số yêu cầu đ
 Lấy cảm hứng từ định luật Little, giới hạn mục tiêu theo backend và lớp tác vụ được ước lượng như sau:
 
 $$
-K_{ik}^{*}=\operatorname{clip}\left(\left\lceil1.5\hat{\mu}_{ik}F_{ik}\right\rceil,2,64\right)
+K_{ik}^{*}=\mathrm{clip}\left(\left\lceil1.5\hat{\mu}_{ik}F_{ik}\right\rceil,2,64\right)
 $$
 
 | Tham số v6                              | Giá trị       |
@@ -287,7 +287,7 @@ Phản hồi cho phép quan sát định danh backend, thông tin tác vụ và 
 | Báo cáo               | LaTeX                                         |
 
 ```text
-adaptive-orchestrator/
+adaptive-load-balancing/
 ├── Dockerfile
 ├── compose.yaml
 ├── requirements.txt
@@ -331,8 +331,8 @@ Cây trên lược bỏ các file phụ và cache. Các công cụ `check_metric
 - Python 3.12 (khuyến nghị, đồng nhất với môi trường Docker).
 
 ```powershell
-git clone https://github.com/TienManh-Manilife/adaptive-orchestrator.git
-cd adaptive-orchestrator
+git clone https://github.com/TienManh-Manilife/adaptive-load-balancing.git
+cd adaptive-load-balancing
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
